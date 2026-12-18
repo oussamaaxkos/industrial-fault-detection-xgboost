@@ -1,0 +1,224 @@
+"""End-to-end training and evaluation workflows."""
+
+from __future__ import annotations
+
+import platform
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import sklearn
+import xgboost
+
+from faultdet.config import resolve_path
+from faultdet.data import Splits, load_dataset, profile_dataset, split_dataset
+from faultdet.evaluation import evaluate_split, plot_feature_importance
+from faultdet.model import (
+    ModelBundle,
+    compute_scale_pos_weight,
+    fit_classifier,
+    select_threshold,
+    tune_hyperparameters,
+)
+from faultdet.utils import ensure_dir, get_logger, save_json, set_seed
+
+logger = get_logger(__name__)
+
+MODEL_FILENAME = "model.joblib"
+NATIVE_MODEL_FILENAME = "xgb_model.json"
+
+
+def _log_metrics(name: str, m: dict[str, Any]) -> None:
+    logger.info(
+        "%-5s | AUC %.3f | AP %.3f | precision %.3f | recall %.3f | F1 %.3f | MCC %.3f",
+        name,
+        m["roc_auc"],
+        m["average_precision"],
+        m["precision"],
+        m["recall"],
+        m["f1"],
+        m["mcc"],
+    )
+
+
+def _make_splits(cfg: dict[str, Any], seed: int) -> tuple[Any, Splits]:
+    dataset = load_dataset(cfg)
+    split_cfg = cfg["split"]
+    splits = split_dataset(
+        dataset,
+        strategy=split_cfg["strategy"],
+        val_size=split_cfg["val_size"],
+        test_size=split_cfg["test_size"],
+        seed=seed,
+    )
+    for name, part in splits.items():
+        logger.info(
+            "Split %-5s | %5d samples | %4d faults (%.2f%%)",
+            name,
+            len(part.y),
+            int(part.y.sum()),
+            100.0 * float(part.y.mean()),
+        )
+    return dataset, splits
+
+
+def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Train, calibrate the decision threshold, evaluate and persist the model."""
+    seed = int(cfg["project"]["seed"])
+    set_seed(seed)
+
+    models_dir = ensure_dir(resolve_path(cfg["output"]["models_dir"]))
+    reports_dir = ensure_dir(resolve_path(cfg["output"]["reports_dir"]))
+    figures_dir = ensure_dir(reports_dir / "figures")
+
+    # 1. Data ---------------------------------------------------------------
+    dataset, splits = _make_splits(cfg, seed)
+    profile = profile_dataset(dataset, cfg["preprocessing"]["max_missing_ratio"])
+    save_json(profile, reports_dir / "data_profile.json")
+    logger.info(
+        "Dataset: %d samples, %d features, fault rate %.2f%%, missing values %.2f%%",
+        profile["n_samples"],
+        profile["n_features"],
+        100 * profile["fault_rate"],
+        100 * profile["overall_missing_ratio"],
+    )
+
+    # 2. Hyperparameters ----------------------------------------------------
+    model_cfg = cfg["model"]
+    n_jobs = int(model_cfg.get("n_jobs", -1))
+    params = {k: v for k, v in model_cfg["params"].items() if k != "n_estimators"}
+    use_spw = model_cfg.get("use_scale_pos_weight", True)
+    scale_pos_weight = compute_scale_pos_weight(splits.train.y) if use_spw else 1.0
+    logger.info("scale_pos_weight = %.2f", scale_pos_weight)
+
+    tuning_report = None
+    if cfg["tuning"]["enabled"]:
+        tuning_report = tune_hyperparameters(
+            splits.train.X,
+            splits.train.y,
+            preprocessing_cfg=cfg["preprocessing"],
+            base_params=params,
+            tuning_cfg=cfg["tuning"],
+            scale_pos_weight=scale_pos_weight,
+            temporal=cfg["split"]["strategy"] == "temporal",
+            seed=seed,
+            n_jobs=n_jobs,
+        )
+        tuned = tuning_report["best_params"]
+        params.update({k: v for k, v in tuned.items() if k != "n_estimators"})
+
+    # 3. Final fit with early stopping on the validation set -----------------
+    column_filter, classifier = fit_classifier(
+        splits.train.X,
+        splits.train.y,
+        splits.val.X,
+        splits.val.y,
+        preprocessing_cfg=cfg["preprocessing"],
+        params=params,
+        n_estimators=int(model_cfg["n_estimators_max"]),
+        early_stopping_rounds=int(model_cfg["early_stopping_rounds"]),
+        scale_pos_weight=scale_pos_weight,
+        early_stopping_metric=model_cfg.get("early_stopping_metric", "logloss"),
+        seed=seed,
+        n_jobs=n_jobs,
+    )
+
+    bundle = ModelBundle(
+        column_filter=column_filter,
+        model=classifier,
+        threshold=0.5,
+        feature_names_in=list(splits.train.X.columns),
+        metadata={
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "python": platform.python_version(),
+            "xgboost": xgboost.__version__,
+            "scikit_learn": sklearn.__version__,
+            "pandas": pd.__version__,
+            "n_features_in": len(splits.train.X.columns),
+            "n_features_used": len(column_filter.columns_out_),
+            "best_iteration": getattr(classifier, "best_iteration", None),
+        },
+    )
+
+    # 4. Decision threshold chosen on the validation set only ----------------
+    beta = float(cfg["threshold"]["beta"])
+    proba_val = bundle.predict_proba(splits.val.X)
+    threshold, val_fbeta = select_threshold(splits.val.y, proba_val, beta=beta)
+    bundle.threshold = threshold
+    logger.info("Decision threshold = %.4f (validation F%.1f = %.3f)", threshold, beta, val_fbeta)
+
+    # 5. Evaluation ----------------------------------------------------------
+    metrics: dict[str, Any] = {
+        "threshold": threshold,
+        "threshold_selection": {"split": "val", "beta": beta, "fbeta": val_fbeta},
+    }
+    predictions_test = None
+    for name, part in splits.items():
+        plots = figures_dir if name != "train" else None
+        split_metrics, proba = evaluate_split(bundle, part, name, plots)
+        metrics[name] = split_metrics
+        _log_metrics(name, split_metrics)
+        if name == "test":
+            predictions_test = pd.DataFrame(
+                {
+                    "y_true": part.y.to_numpy(),
+                    "proba_fault": proba,
+                    "y_pred": (proba >= threshold).astype(int),
+                },
+                index=part.X.index,
+            )
+            predictions_test.index.name = "row_id"
+
+    importance = bundle.feature_importance("gain")
+    plot_feature_importance(importance, figures_dir / "feature_importance.png")
+
+    # 6. Persistence ---------------------------------------------------------
+    model_path = bundle.save(models_dir / MODEL_FILENAME)
+    classifier.save_model(models_dir / NATIVE_MODEL_FILENAME)
+    save_json(metrics, reports_dir / "metrics.json")
+    importance.to_csv(reports_dir / "feature_importance.csv", header=True, index_label="feature")
+    predictions_test.to_csv(reports_dir / "predictions_test.csv")
+    save_json(
+        {
+            "config": cfg,
+            "final_params": params,
+            "scale_pos_weight": scale_pos_weight,
+            "tuning": tuning_report,
+            "preprocessing": {
+                "dropped_for_missing_values": column_filter.dropped_missing_,
+                "dropped_as_constant": column_filter.dropped_constant_,
+            },
+            "metadata": bundle.metadata,
+        },
+        reports_dir / "run_summary.json",
+    )
+    logger.info("Model saved to %s", model_path)
+    logger.info("Reports saved to %s", reports_dir)
+    return {"metrics": metrics, "model_path": str(model_path), "reports_dir": str(reports_dir)}
+
+
+def run_evaluation(
+    cfg: dict[str, Any],
+    model_path: str | Path | None = None,
+    split_name: str = "test",
+) -> dict[str, Any]:
+    """Re-evaluate a saved model on one split rebuilt from the configuration."""
+    if split_name not in {"train", "val", "test"}:
+        raise ValueError("split_name must be 'train', 'val' or 'test'.")
+
+    seed = int(cfg["project"]["seed"])
+    path = (
+        resolve_path(model_path)
+        if model_path
+        else resolve_path(cfg["output"]["models_dir"]) / MODEL_FILENAME
+    )
+    bundle = ModelBundle.load(path)
+    _, splits = _make_splits(cfg, seed)
+    part = getattr(splits, split_name)
+
+    out_dir = ensure_dir(resolve_path(cfg["output"]["reports_dir"]) / "evaluation")
+    metrics, _ = evaluate_split(bundle, part, split_name, out_dir / "figures")
+    save_json(metrics, out_dir / f"metrics_{split_name}.json")
+    _log_metrics(split_name, metrics)
+    return metrics
