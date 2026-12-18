@@ -1,0 +1,17 @@
+# Lightweight configuration used for the smoke test on synthetic data.
+extends: config.yaml
+
+data:
+  dataset: custom
+  custom:
+    path: data/raw/synthetic_process.csv
+    target: target
+    timestamp: timestamp
+
+tuning:
+  n_iter: 10
+  cv_splits: 3
+
+output:
+  models_dir: models/synthetic
+  reports_dir: reports/synthetic
