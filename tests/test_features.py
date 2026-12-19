@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from faultdet.features import ColumnFilter
+from faultdet.features import ColumnFilter, FeatureSelector, build_preprocessor
 
 
 @pytest.fixture()
@@ -59,3 +59,70 @@ def test_filter_raises_when_nothing_is_left():
     df = pd.DataFrame({"a": [1.0, 1.0], "b": [2.0, 2.0]})
     with pytest.raises(ValueError, match="every column"):
         ColumnFilter().fit(df)
+
+
+# --------------------------------------------------------------------------- #
+# FeatureSelector and preprocessing pipeline
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def signal_frame():
+    """Two informative sensors among 20 noisy ones, with 10 % of faults."""
+    rng = np.random.default_rng(1)
+    n = 600
+    y = (rng.random(n) < 0.1).astype(int)
+    X = pd.DataFrame(rng.normal(size=(n, 20)), columns=[f"s{i:02d}" for i in range(20)])
+    X["s03"] += 3.0 * y
+    X["s11"] -= 2.5 * y
+    return X, pd.Series(y)
+
+
+def test_selector_keeps_the_informative_columns(signal_frame):
+    X, y = signal_frame
+    selector = FeatureSelector(top_k=5, random_state=0, n_jobs=1).fit(X, y)
+
+    assert len(selector.columns_out_) <= 5
+    assert {"s03", "s11"} <= set(selector.columns_out_)
+    # original column order is preserved
+    assert selector.columns_out_ == [c for c in X.columns if c in selector.columns_out_]
+    assert list(selector.transform(X).columns) == selector.columns_out_
+
+
+def test_selector_ranking_comes_from_fit_only(signal_frame):
+    X, y = signal_frame
+    selector = FeatureSelector(top_k=3, random_state=0, n_jobs=1).fit(X, y)
+
+    other = X.copy()
+    other["s03"] = 0.0  # changing the data afterwards must not change the selection
+    assert list(selector.transform(other).columns) == selector.columns_out_
+
+
+def test_selector_requires_a_target(signal_frame):
+    X, _ = signal_frame
+    with pytest.raises(ValueError, match="target"):
+        FeatureSelector().fit(X, None)
+
+
+def test_selector_top_k_larger_than_number_of_columns(signal_frame):
+    X, y = signal_frame
+    selector = FeatureSelector(top_k=500, random_state=0, n_jobs=1).fit(X, y)
+    assert 2 <= len(selector.columns_out_) <= X.shape[1]
+
+
+def test_selector_transform_reports_missing_columns(signal_frame):
+    X, y = signal_frame
+    selector = FeatureSelector(top_k=5, random_state=0, n_jobs=1).fit(X, y)
+    with pytest.raises(ValueError, match="missing"):
+        selector.transform(X.drop(columns=selector.columns_out_[:1]))
+
+
+def test_build_preprocessor_steps_follow_the_config(signal_frame):
+    X, y = signal_frame
+    base = {"max_missing_ratio": 0.5, "drop_constant": True}
+
+    plain = build_preprocessor(base)
+    assert [name for name, _ in plain.steps] == ["filter"]
+
+    cfg = {**base, "feature_selection": {"enabled": True, "top_k": 4}}
+    full = build_preprocessor(cfg, seed=0, n_jobs=1).fit(X, y)
+    assert [name for name, _ in full.steps] == ["filter", "select"]
+    assert full.transform(X).shape[1] <= 4

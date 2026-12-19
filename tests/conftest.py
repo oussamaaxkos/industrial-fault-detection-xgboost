@@ -27,6 +27,8 @@ def test_config(tmp_path, synthetic_csv):
         path=str(synthetic_csv), target="target", timestamp="timestamp"
     )
     cfg["tuning"]["enabled"] = False
+    cfg["preprocessing"]["feature_selection"] = {"enabled": False, "top_k": 10}
+    cfg["evaluation"]["bootstrap"].update(n_boot=100)
     cfg["model"]["n_estimators_max"] = 80
     cfg["model"]["early_stopping_rounds"] = 10
     cfg["model"]["n_jobs"] = 2
