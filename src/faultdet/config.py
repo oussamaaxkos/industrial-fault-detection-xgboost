@@ -66,6 +66,20 @@ def validate_config(cfg: dict[str, Any]) -> None:
     if not 0 <= cfg["preprocessing"]["max_missing_ratio"] <= 1:
         raise ValueError("preprocessing.max_missing_ratio must be in [0, 1]")
 
+    supported = ("xgboost", "logistic_regression", "random_forest", "extra_trees")
+    if cfg["model"].get("type", "xgboost") not in supported:
+        raise ValueError(f"model.type must be one of {supported}")
+
+    backtest = cfg.get("backtest") or {}
+    if backtest:
+        if int(backtest.get("n_folds", 5)) < 1:
+            raise ValueError("backtest.n_folds must be at least 1")
+        if not 0 < float(backtest.get("initial_train_fraction", 0.4)) < 1:
+            raise ValueError("backtest.initial_train_fraction must be in (0, 1)")
+        unknown = [m for m in backtest.get("models", []) if m not in supported]
+        if unknown:
+            raise ValueError(f"backtest.models contains unknown model types: {unknown}")
+
     if cfg["model"].get("early_stopping_metric", "logloss") not in {"logloss", "auc", "aucpr"}:
         raise ValueError("model.early_stopping_metric must be 'logloss', 'auc' or 'aucpr'")
 

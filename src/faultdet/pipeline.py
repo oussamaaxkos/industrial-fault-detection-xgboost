@@ -16,7 +16,9 @@ from faultdet.data import Splits, load_dataset, profile_dataset, split_dataset
 from faultdet.evaluation import evaluate_split, plot_feature_importance
 from faultdet.model import (
     ModelBundle,
+    check_model_type,
     compute_scale_pos_weight,
+    default_params,
     fit_classifier,
     select_threshold,
     tune_hyperparameters,
@@ -103,7 +105,9 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
     # 2. Hyperparameters ----------------------------------------------------
     model_cfg = cfg["model"]
     n_jobs = int(model_cfg.get("n_jobs", -1))
-    params = {k: v for k, v in model_cfg["params"].items() if k != "n_estimators"}
+    model_type = check_model_type(model_cfg.get("type", "xgboost"))
+    params = default_params(model_cfg, model_type)
+    logger.info("Model type: %s", model_type)
     use_spw = model_cfg.get("use_scale_pos_weight", True)
     scale_pos_weight = compute_scale_pos_weight(splits.train.y) if use_spw else 1.0
     logger.info("scale_pos_weight = %.2f", scale_pos_weight)
@@ -120,9 +124,14 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
             temporal=cfg["split"]["strategy"] == "temporal",
             seed=seed,
             n_jobs=n_jobs,
+            model_type=model_type,
         )
         tuned = tuning_report["best_params"]
-        params.update({k: v for k, v in tuned.items() if k != "n_estimators"})
+        # XGBoost: the number of trees is set by early stopping, not by the search.
+        for key, value in tuned.items():
+            if model_type == "xgboost" and key == "n_estimators":
+                continue
+            params[key] = value
 
     # 3. Final fit with early stopping on the validation set -----------------
     preprocessor, classifier = fit_classifier(
@@ -138,6 +147,7 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
         early_stopping_metric=model_cfg.get("early_stopping_metric", "logloss"),
         seed=seed,
         n_jobs=n_jobs,
+        model_type=model_type,
     )
 
     bundle = ModelBundle(
@@ -145,7 +155,9 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
         model=classifier,
         threshold=0.5,
         feature_names_in=list(splits.train.X.columns),
+        model_type=model_type,
         metadata={
+            "model_type": model_type,
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "python": platform.python_version(),
             "xgboost": xgboost.__version__,
@@ -202,17 +214,25 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
     )
 
     importance = bundle.feature_importance("gain")
-    plot_feature_importance(importance, figures_dir / "feature_importance.png")
+    importance_title, importance_label = bundle.importance_labels()
+    plot_feature_importance(
+        importance,
+        figures_dir / "feature_importance.png",
+        title=importance_title,
+        xlabel=importance_label,
+    )
 
     # 6. Persistence ---------------------------------------------------------
     model_path = bundle.save(models_dir / MODEL_FILENAME)
-    classifier.save_model(models_dir / NATIVE_MODEL_FILENAME)
+    if model_type == "xgboost":
+        classifier.save_model(models_dir / NATIVE_MODEL_FILENAME)
     save_json(metrics, reports_dir / "metrics.json")
     importance.to_csv(reports_dir / "feature_importance.csv", header=True, index_label="feature")
     predictions_test.to_csv(reports_dir / "predictions_test.csv")
     save_json(
         {
             "config": cfg,
+            "model_type": model_type,
             "final_params": params,
             "scale_pos_weight": scale_pos_weight,
             "tuning": tuning_report,

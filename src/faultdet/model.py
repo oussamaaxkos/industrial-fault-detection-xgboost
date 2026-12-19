@@ -1,4 +1,4 @@
-"""XGBoost model construction, tuning, thresholding and persistence."""
+"""Model construction (XGBoost and scikit-learn baselines), tuning, thresholding, persistence."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import joblib
 import numpy as np
 import pandas as pd
 from scipy.stats import loguniform, randint, uniform
+from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import precision_recall_curve
 from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, TimeSeriesSplit
 from sklearn.pipeline import Pipeline
@@ -20,14 +22,15 @@ from faultdet.utils import get_logger, to_builtin
 
 logger = get_logger(__name__)
 
+SUPPORTED_MODELS = ("xgboost", "logistic_regression", "random_forest", "extra_trees")
 EARLY_STOPPING_METRICS = ("logloss", "auc", "aucpr")
 
-# Search space explored by the randomised search. The `clf__` prefix targets the
+# Search spaces explored by the randomised search. The `clf__` prefix targets the
 # classifier step of the preprocessing + model pipeline.
 #
-# The space is deliberately biased towards simple, strongly regularised models (shallow
-# trees, large minimum child weight, aggressive subsampling, strong L2 penalty): with a few
-# dozen faults, complex models memorise the training set and do not generalise.
+# The spaces are deliberately biased towards simple, strongly regularised models (shallow
+# trees, large leaves, strong penalties): with a few dozen faults, complex models memorise
+# the training set and do not generalise.
 SEARCH_SPACE: dict[str, Any] = {
     "clf__n_estimators": randint(100, 400),
     "clf__learning_rate": loguniform(0.01, 0.1),
@@ -39,6 +42,38 @@ SEARCH_SPACE: dict[str, Any] = {
     "clf__reg_alpha": loguniform(1e-2, 10.0),
     "clf__reg_lambda": loguniform(1.0, 50.0),
 }
+
+_FOREST_SPACE: dict[str, Any] = {
+    "clf__n_estimators": randint(200, 600),
+    "clf__max_depth": randint(3, 10),
+    "clf__min_samples_leaf": randint(3, 20),
+    "clf__max_features": ["sqrt", "log2", 0.3],
+}
+
+SEARCH_SPACES: dict[str, dict[str, Any]] = {
+    "xgboost": SEARCH_SPACE,
+    "logistic_regression": {"clf__C": loguniform(1e-4, 1.0)},
+    "random_forest": _FOREST_SPACE,
+    "extra_trees": _FOREST_SPACE,
+}
+
+
+def check_model_type(model_type: str) -> str:
+    if model_type not in SUPPORTED_MODELS:
+        raise ValueError(f"Unknown model type '{model_type}'. Supported: {SUPPORTED_MODELS}.")
+    return model_type
+
+
+def default_params(model_cfg: dict[str, Any], model_type: str) -> dict[str, Any]:
+    """Default hyperparameters of a model type, read from the `model` config section.
+
+    XGBoost parameters live in `model.params`; the other models are configured in
+    `model.other_params.<type>`.
+    """
+    check_model_type(model_type)
+    if model_type == "xgboost":
+        return {k: v for k, v in (model_cfg.get("params") or {}).items() if k != "n_estimators"}
+    return dict((model_cfg.get("other_params") or {}).get(model_type) or {})
 
 
 def compute_scale_pos_weight(y: pd.Series) -> float:
@@ -88,6 +123,53 @@ def build_classifier(
     )
 
 
+def build_estimator(
+    model_type: str,
+    params: dict[str, Any],
+    *,
+    scale_pos_weight: float = 1.0,
+    n_estimators: int = 300,
+    early_stopping_rounds: int | None = None,
+    early_stopping_metric: str = "logloss",
+    seed: int = 42,
+    n_jobs: int = -1,
+) -> Any:
+    """Create the classifier of a given type.
+
+    The class imbalance is handled with `scale_pos_weight` for XGBoost and with balanced
+    class weights for the scikit-learn models. `n_estimators` and the early stopping
+    arguments only concern XGBoost; the forests take their number of trees from `params`.
+    """
+    check_model_type(model_type)
+    params = dict(params)
+
+    if model_type == "xgboost":
+        params.pop("n_estimators", None)
+        return build_classifier(
+            params,
+            n_estimators=n_estimators,
+            early_stopping_rounds=early_stopping_rounds,
+            scale_pos_weight=scale_pos_weight,
+            early_stopping_metric=early_stopping_metric,
+            seed=seed,
+            n_jobs=n_jobs,
+        )
+
+    if model_type == "logistic_regression":
+        settings = {"C": 0.05, "max_iter": 2000, **params}
+        return LogisticRegression(class_weight="balanced", random_state=seed, **settings)
+
+    settings = {
+        "n_estimators": 500,
+        "max_depth": 6,
+        "min_samples_leaf": 5,
+        "max_features": "sqrt",
+        **params,
+    }
+    forest = RandomForestClassifier if model_type == "random_forest" else ExtraTreesClassifier
+    return forest(class_weight="balanced_subsample", random_state=seed, n_jobs=n_jobs, **settings)
+
+
 def tune_hyperparameters(
     X: pd.DataFrame,
     y: pd.Series,
@@ -99,23 +181,30 @@ def tune_hyperparameters(
     temporal: bool,
     seed: int,
     n_jobs: int,
+    model_type: str = "xgboost",
 ) -> dict[str, Any]:
     """Randomised hyperparameter search with leakage-free cross-validation.
 
-    The preprocessing (column filter and optional feature selection) is part of the
-    pipeline, so it is refitted inside every fold and never sees the validation fold.
+    The preprocessing (column filter, optional feature selection, imputation) is part of
+    the pipeline, so it is refitted inside every fold and never sees the validation fold.
     Folds respect the chronology (expanding window) when the split is temporal.
     """
-    params = {k: v for k, v in base_params.items() if k != "n_estimators"}
+    check_model_type(model_type)
     pipeline = Pipeline(
         [
-            ("prep", build_preprocessor(preprocessing_cfg, seed=seed, n_jobs=n_jobs)),
+            (
+                "prep",
+                build_preprocessor(
+                    preprocessing_cfg, seed=seed, n_jobs=n_jobs, model_type=model_type
+                ),
+            ),
             (
                 "clf",
-                build_classifier(
-                    params,
-                    n_estimators=300,
+                build_estimator(
+                    model_type,
+                    base_params,
                     scale_pos_weight=scale_pos_weight,
+                    n_estimators=300,
                     seed=seed,
                     n_jobs=n_jobs,
                 ),
@@ -131,17 +220,18 @@ def tune_hyperparameters(
 
     search = RandomizedSearchCV(
         pipeline,
-        param_distributions=SEARCH_SPACE,
+        param_distributions=SEARCH_SPACES[model_type],
         n_iter=int(tuning_cfg["n_iter"]),
         scoring=tuning_cfg["scoring"],
         cv=cv,
         random_state=seed,
         refit=False,
-        n_jobs=1,  # XGBoost already parallelises internally
+        n_jobs=1,  # the estimators already parallelise internally
         error_score="raise",
     )
     logger.info(
-        "Hyperparameter search: %d candidates x %d folds (scoring=%s, %s CV)",
+        "Hyperparameter search (%s): %d candidates x %d folds (scoring=%s, %s CV)",
+        model_type,
         search.n_iter,
         n_splits,
         tuning_cfg["scoring"],
@@ -187,29 +277,40 @@ def fit_classifier(
     seed: int,
     n_jobs: int,
     early_stopping_metric: str = "logloss",
-) -> tuple[Pipeline, XGBClassifier]:
-    """Fit the preprocessing and the classifier, with early stopping on the validation set.
+    model_type: str = "xgboost",
+) -> tuple[Pipeline, Any]:
+    """Fit the preprocessing and the classifier.
 
-    The preprocessing (column filter, optional feature selection) is fitted on the training
-    data only; the validation set is merely transformed.
+    XGBoost uses early stopping on the validation set. The scikit-learn models have no
+    early stopping and are fitted on the training set only. The preprocessing is always
+    fitted on the training data only; the validation set is merely transformed.
     """
-    preprocessor = build_preprocessor(preprocessing_cfg, seed=seed, n_jobs=n_jobs)
+    check_model_type(model_type)
+    preprocessor = build_preprocessor(
+        preprocessing_cfg, seed=seed, n_jobs=n_jobs, model_type=model_type
+    )
     preprocessor.fit(X_train, y_train)
     Xtr = preprocessor.transform(X_train)
-    Xva = preprocessor.transform(X_val)
 
-    classifier = build_classifier(
-        {k: v for k, v in params.items() if k != "n_estimators"},
-        n_estimators=n_estimators,
-        early_stopping_rounds=early_stopping_rounds,
+    classifier = build_estimator(
+        model_type,
+        params,
         scale_pos_weight=scale_pos_weight,
+        n_estimators=n_estimators,
+        early_stopping_rounds=early_stopping_rounds if model_type == "xgboost" else None,
         early_stopping_metric=early_stopping_metric,
         seed=seed,
         n_jobs=n_jobs,
     )
-    classifier.fit(Xtr, y_train, eval_set=[(Xtr, y_train), (Xva, y_val)], verbose=False)
+    if model_type == "xgboost":
+        Xva = preprocessor.transform(X_val)
+        classifier.fit(Xtr, y_train, eval_set=[(Xtr, y_train), (Xva, y_val)], verbose=False)
+    else:
+        classifier.fit(Xtr, y_train)
+
     logger.info(
-        "Model fitted on %d features; best iteration: %s",
+        "%s fitted on %d features; best iteration: %s",
+        model_type,
         Xtr.shape[1],
         getattr(classifier, "best_iteration", "n/a"),
     )
@@ -237,10 +338,11 @@ class ModelBundle:
     """Everything required to score new data: preprocessing, model and decision threshold."""
 
     preprocessor: Pipeline
-    model: XGBClassifier
+    model: Any
     threshold: float
     feature_names_in: list[str]
     metadata: dict[str, Any] = field(default_factory=dict)
+    model_type: str = "xgboost"
 
     def _prepare(self, X: pd.DataFrame) -> pd.DataFrame:
         absent = [c for c in self.feature_names_in if c not in X.columns]
@@ -257,12 +359,32 @@ class ModelBundle:
         cutoff = self.threshold if threshold is None else threshold
         return (self.predict_proba(X) >= cutoff).astype(int)
 
+    def importance_labels(self) -> tuple[str, str]:
+        """Title and axis label describing the importance returned by `feature_importance`."""
+        if self.model_type == "xgboost":
+            return "Feature importance (gain)", "Average gain"
+        if self.model_type == "logistic_regression":
+            return "Feature importance (absolute coefficient)", "Absolute standardised coefficient"
+        return "Feature importance (impurity decrease)", "Mean decrease in impurity"
+
     def feature_importance(self, importance_type: str = "gain") -> pd.Series:
-        """Importance of every retained feature, sorted in decreasing order."""
-        scores = self.model.get_booster().get_score(importance_type=importance_type)
+        """Importance of every feature used by the model, sorted in decreasing order.
+
+        XGBoost: average gain (or the given `importance_type`). Logistic regression: absolute
+        value of the coefficients of the standardised features. Forests: impurity decrease.
+        """
         used = list(self.model.feature_names_in_)
-        series = pd.Series(scores, dtype=float).reindex(used)
-        return series.fillna(0.0).sort_values(ascending=False).rename(importance_type)
+        if self.model_type == "xgboost":
+            scores = self.model.get_booster().get_score(importance_type=importance_type)
+            series = pd.Series(scores, dtype=float).reindex(used)
+            name = importance_type
+        elif self.model_type == "logistic_regression":
+            series = pd.Series(np.abs(self.model.coef_.ravel()), index=used, dtype=float)
+            name = "abs_coefficient"
+        else:
+            series = pd.Series(self.model.feature_importances_, index=used, dtype=float)
+            name = "impurity_decrease"
+        return series.fillna(0.0).sort_values(ascending=False).rename(name)
 
     def save(self, path: str | Path) -> Path:
         path = Path(path)

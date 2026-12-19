@@ -32,6 +32,7 @@ preprocessing:
     top_k: 40                    # number of sensors kept, ranked by XGBoost gain importance
 
 model:
+  type: xgboost                  # xgboost | logistic_regression | random_forest | extra_trees
   n_estimators_max: 2000         # upper bound, the effective number is set by early stopping
   early_stopping_rounds: 50
   early_stopping_metric: logloss # logloss | auc | aucpr (monitored on the validation set)
@@ -46,6 +47,19 @@ model:
     gamma: 1.0
     reg_alpha: 0.5
     reg_lambda: 5.0
+  other_params:                  # default hyperparameters of the other model types
+    logistic_regression:
+      C: 0.05                    # strong L2 regularisation (inverse of the penalty strength)
+    random_forest:
+      n_estimators: 500
+      max_depth: 6
+      min_samples_leaf: 5
+      max_features: sqrt
+    extra_trees:
+      n_estimators: 500
+      max_depth: 6
+      min_samples_leaf: 5
+      max_features: sqrt
 
 tuning:
   enabled: true
@@ -62,6 +76,13 @@ evaluation:
     enabled: true                # confidence intervals on the validation and test metrics
     n_boot: 1000
     confidence: 0.95
+
+backtest:                        # rolling-origin comparison of the model types
+  models: [xgboost, logistic_regression, random_forest, extra_trees]
+  n_folds: 5                     # number of successive out-of-time test blocks
+  initial_train_fraction: 0.4    # share of the oldest rows used by the first training window
+  xgboost_n_estimators: 200      # fixed number of trees (no validation set for early stopping)
+  output_dir: reports/comparison
 
 output:
   models_dir: models

@@ -199,12 +199,16 @@ def plot_confusion_matrix(cm: dict[str, int], path: Path, title: str) -> None:
 
 
 def plot_feature_importance(
-    importance: pd.Series, path: Path, top_n: int = 20, title: str = "Feature importance (gain)"
+    importance: pd.Series,
+    path: Path,
+    top_n: int = 20,
+    title: str = "Feature importance (gain)",
+    xlabel: str = "Average gain",
 ) -> None:
     top = importance.head(top_n).iloc[::-1]
     fig, ax = plt.subplots(figsize=(7, 0.32 * len(top) + 1.5))
     ax.barh(top.index.astype(str), top.to_numpy(), color="#2b6cb0")
-    ax.set_xlabel("Average gain")
+    ax.set_xlabel(xlabel)
     ax.set_title(title)
     ax.grid(axis="x", alpha=0.3)
     _finalise(fig, path)

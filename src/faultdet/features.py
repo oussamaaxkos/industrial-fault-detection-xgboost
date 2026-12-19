@@ -7,7 +7,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 from sklearn.utils.validation import check_is_fitted
 from xgboost import XGBClassifier
 
@@ -167,11 +169,19 @@ def build_column_filter(preprocessing_cfg: dict[str, Any]) -> ColumnFilter:
 
 
 def build_preprocessor(
-    preprocessing_cfg: dict[str, Any], seed: int = 42, n_jobs: int = -1
+    preprocessing_cfg: dict[str, Any],
+    seed: int = 42,
+    n_jobs: int = -1,
+    model_type: str = "xgboost",
 ) -> Pipeline:
-    """Create the preprocessing pipeline: column filter, then optional feature selection.
+    """Create the preprocessing pipeline.
 
-    Steps are named `filter` and, when enabled, `select`.
+    Steps: `filter` (column filter), `select` (optional feature selection) and, for the
+    models that cannot handle missing values natively, `impute` (median) and, for the
+    logistic regression, `scale` (standardisation). XGBoost needs neither: it learns a
+    default direction for missing values and is insensitive to the scale of the features.
+
+    All steps are fitted on the training data only and keep the pandas column names.
     """
     steps: list[tuple[str, Any]] = [("filter", build_column_filter(preprocessing_cfg))]
     selection = preprocessing_cfg.get("feature_selection") or {}
@@ -182,4 +192,8 @@ def build_preprocessor(
                 FeatureSelector(top_k=int(selection["top_k"]), random_state=seed, n_jobs=n_jobs),
             )
         )
+    if model_type != "xgboost":
+        steps.append(("impute", SimpleImputer(strategy="median").set_output(transform="pandas")))
+    if model_type == "logistic_regression":
+        steps.append(("scale", StandardScaler().set_output(transform="pandas")))
     return Pipeline(steps)
