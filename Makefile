@@ -1,7 +1,7 @@
 PYTHON ?= python
 CONFIG ?= configs/config.yaml
 
-.PHONY: help install install-dev download train evaluate diagnostics test lint smoke clean
+.PHONY: help install install-dev download train evaluate compare diagnostics test lint smoke clean
 
 help:
 	@echo "Available targets:"
@@ -10,6 +10,7 @@ help:
 	@echo "  download     Download the SECOM dataset into data/raw"
 	@echo "  train        Train the XGBoost model (CONFIG=$(CONFIG))"
 	@echo "  evaluate     Evaluate the saved model on the test split"
+	@echo "  compare      Compare the model types with the rolling-origin evaluation"
 	@echo "  diagnostics  Run the stratified-split and no-selection experiments (no tuning)"
 	@echo "  test         Run the unit and integration tests"
 	@echo "  lint         Run ruff static analysis"
@@ -30,6 +31,9 @@ train:
 
 evaluate:
 	$(PYTHON) scripts/evaluate.py --config $(CONFIG)
+
+compare:
+	$(PYTHON) scripts/compare_models.py --config $(CONFIG)
 
 diagnostics:
 	$(PYTHON) scripts/train.py --config configs/secom_stratified.yaml --no-tuning
