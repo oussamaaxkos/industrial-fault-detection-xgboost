@@ -269,7 +269,7 @@ Après un entraînement, les fichiers suivants sont générés :
 
 ### **PROJET EN COURS DE DÉVELOPPEMENT : OPTIMISATION DU MODÈLE EN COURS**
 
-**Le défi actuel est d'améliorer les performances de détection du modèle. Avec un découpage chronologique strict, il ne se distingue pas encore du hasard : les résultats ci-dessous sont un point de départ, pas un résultat final.**
+**Le défi actuel est d'améliorer les performances de détection du modèle. Avec un découpage chronologique strict, le jeu de test final ne se distingue pas du hasard, et l'évaluation glissante ne montre qu'un signal modeste (AUC groupée de 0,64 pour le meilleur modèle) : les résultats ci-dessous sont un point de départ, pas un résultat final.**
 
 ### Résultats sur SECOM
 
@@ -304,14 +304,25 @@ Pour conclure qu'un modèle apporte une information réelle, la borne basse de l
 
 ### Comparaison des modèles (évaluation chronologique glissante)
 
-À compléter après exécution de `python scripts/compare_models.py`, à partir de `reports/comparison/backtest_summary.md` : 5 blocs de test successifs, prédictions regroupées, hyperparamètres par défaut.
+Résultats de `python scripts/compare_models.py` : 5 blocs de test successifs (40 % des lots les plus anciens pour le premier entraînement), prédictions hors période regroupées, hyperparamètres par défaut, exécution sur Google Colab.
 
 | Modèle | ROC AUC groupée [IC 95 %] | PR AUC groupée [IC 95 %] | AUC moyenne par pli (écart-type) | Signal détecté |
 |---|---|---|---|---|
-| xgboost | à compléter | à compléter | à compléter | à compléter |
-| logistic_regression | à compléter | à compléter | à compléter | à compléter |
-| random_forest | à compléter | à compléter | à compléter | à compléter |
-| extra_trees | à compléter | à compléter | à compléter | à compléter |
+| xgboost | 0,642 [0,567 ; 0,722] | 0,080 [0,048 ; 0,172] | 0,665 (0,101) | oui |
+| random_forest | 0,615 [0,520 ; 0,704] | 0,095 [0,050 ; 0,203] | 0,664 (0,150) | oui |
+| extra_trees | 0,554 [0,450 ; 0,646] | 0,081 [0,043 ; 0,182] | 0,572 (0,215) | non |
+| logistic_regression | 0,494 [0,416 ; 0,576] | 0,043 [0,029 ; 0,071] | 0,537 (0,155) | non |
+
+Les blocs de test contiennent 39 défauts sur 940 lots (taux de 4,1 %), contre 65 défauts sur 627 lots (environ 10 %) dans la fenêtre initiale d'entraînement.
+
+Lecture :
+
+- XGBoost est le seul modèle dont l'intervalle de l'AUC exclut nettement 0,5. L'AUC de 0,64 est modeste mais indique un signal faible, cohérent avec les valeurs rapportées dans la littérature pour une évaluation chronologique. Sa précision moyenne (0,080) vaut environ deux fois le taux de défauts (0,041).
+- La forêt aléatoire obtient un résultat proche (AUC 0,615), avec une borne basse à peine au-dessus de 0,5. La différence avec XGBoost est inférieure à la largeur des intervalles : les deux modèles ne peuvent pas être départagés.
+- Les extra trees et la régression logistique ne détectent aucun signal. La précision moyenne de la régression logistique (0,043) est celle du hasard.
+- Les résultats varient beaucoup d'un bloc à l'autre (écart-type de l'AUC par pli de 0,10 à 0,22) : le modèle n'est pas fiable bloc par bloc.
+- Le taux de défauts passe d'environ 10 % à 4 % au fil du temps : le procédé n'est pas stationnaire, ce qui explique en partie la difficulté.
+- Précautions : hyperparamètres par défaut (non optimisés), intervalles optimistes car les lots consécutifs sont corrélés, et choix du meilleur de quatre modèles sur les mêmes données, ce qui biaise légèrement son score vers le haut.
 
 ## 9. Utiliser un autre jeu de données
 
