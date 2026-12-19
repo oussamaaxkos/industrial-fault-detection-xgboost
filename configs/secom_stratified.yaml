@@ -1,0 +1,14 @@
+# Diagnostic experiment: random stratified split instead of the chronological split.
+#
+# If the metrics are much better than with the temporal split, the gap is explained by
+# the drift of the process over time. A random split leaks that drift between the training
+# and the test sets, so these numbers must NOT be reported as the expected performance in
+# production. They only serve to understand the dataset.
+extends: config.yaml
+
+split:
+  strategy: stratified
+
+output:
+  models_dir: models/stratified
+  reports_dir: reports/stratified

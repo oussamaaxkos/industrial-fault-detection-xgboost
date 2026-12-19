@@ -1,0 +1,13 @@
+# Ablation experiment: same pipeline without the feature selection step.
+#
+# Compare the metrics with the main configuration to measure what the selection brings
+# (all sensors that pass the column filter are given to the model).
+extends: config.yaml
+
+preprocessing:
+  feature_selection:
+    enabled: false
+
+output:
+  models_dir: models/no_selection
+  reports_dir: reports/no_selection
