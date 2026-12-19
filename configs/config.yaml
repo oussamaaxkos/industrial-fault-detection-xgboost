@@ -27,6 +27,9 @@ split:
 preprocessing:
   max_missing_ratio: 0.5         # drop features with a higher share of missing values
   drop_constant: true            # drop features with a single distinct value
+  feature_selection:
+    enabled: true                # keep only the most informative sensors (fitted on train only)
+    top_k: 40                    # number of sensors kept, ranked by XGBoost gain importance
 
 model:
   n_estimators_max: 2000         # upper bound, the effective number is set by early stopping
@@ -35,14 +38,14 @@ model:
   use_scale_pos_weight: true     # compensate for class imbalance
   n_jobs: -1
   params:                        # default hyperparameters (overridden by tuning when enabled)
-    learning_rate: 0.05
-    max_depth: 4
-    min_child_weight: 3
-    subsample: 0.8
-    colsample_bytree: 0.6
-    gamma: 0.0
-    reg_alpha: 0.1
-    reg_lambda: 1.0
+    learning_rate: 0.03          # simple, strongly regularised model: few faults, many sensors
+    max_depth: 3
+    min_child_weight: 5
+    subsample: 0.7
+    colsample_bytree: 0.5
+    gamma: 1.0
+    reg_alpha: 0.5
+    reg_lambda: 5.0
 
 tuning:
   enabled: true
@@ -53,6 +56,12 @@ tuning:
 threshold:
   beta: 1.0                      # F-beta used to pick the decision threshold on the validation set
                                  # beta > 1 favours recall (fewer missed faults)
+
+evaluation:
+  bootstrap:
+    enabled: true                # confidence intervals on the validation and test metrics
+    n_boot: 1000
+    confidence: 0.95
 
 output:
   models_dir: models

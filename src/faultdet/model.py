@@ -15,7 +15,7 @@ from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, TimeSer
 from sklearn.pipeline import Pipeline
 from xgboost import XGBClassifier
 
-from faultdet.features import ColumnFilter, build_column_filter
+from faultdet.features import build_preprocessor
 from faultdet.utils import get_logger, to_builtin
 
 logger = get_logger(__name__)
@@ -24,16 +24,20 @@ EARLY_STOPPING_METRICS = ("logloss", "auc", "aucpr")
 
 # Search space explored by the randomised search. The `clf__` prefix targets the
 # classifier step of the preprocessing + model pipeline.
+#
+# The space is deliberately biased towards simple, strongly regularised models (shallow
+# trees, large minimum child weight, aggressive subsampling, strong L2 penalty): with a few
+# dozen faults, complex models memorise the training set and do not generalise.
 SEARCH_SPACE: dict[str, Any] = {
-    "clf__n_estimators": randint(150, 600),
-    "clf__learning_rate": loguniform(0.01, 0.2),
-    "clf__max_depth": randint(2, 8),
-    "clf__min_child_weight": randint(1, 10),
-    "clf__subsample": uniform(0.6, 0.4),
-    "clf__colsample_bytree": uniform(0.4, 0.6),
+    "clf__n_estimators": randint(100, 400),
+    "clf__learning_rate": loguniform(0.01, 0.1),
+    "clf__max_depth": randint(2, 5),
+    "clf__min_child_weight": randint(3, 20),
+    "clf__subsample": uniform(0.5, 0.4),
+    "clf__colsample_bytree": uniform(0.3, 0.5),
     "clf__gamma": uniform(0.0, 5.0),
-    "clf__reg_alpha": loguniform(1e-3, 10.0),
-    "clf__reg_lambda": loguniform(1e-2, 10.0),
+    "clf__reg_alpha": loguniform(1e-2, 10.0),
+    "clf__reg_lambda": loguniform(1.0, 50.0),
 }
 
 
@@ -98,13 +102,14 @@ def tune_hyperparameters(
 ) -> dict[str, Any]:
     """Randomised hyperparameter search with leakage-free cross-validation.
 
-    The column filter is part of the pipeline, so it is refitted inside every fold.
+    The preprocessing (column filter and optional feature selection) is part of the
+    pipeline, so it is refitted inside every fold and never sees the validation fold.
     Folds respect the chronology (expanding window) when the split is temporal.
     """
     params = {k: v for k, v in base_params.items() if k != "n_estimators"}
     pipeline = Pipeline(
         [
-            ("filter", build_column_filter(preprocessing_cfg)),
+            ("prep", build_preprocessor(preprocessing_cfg, seed=seed, n_jobs=n_jobs)),
             (
                 "clf",
                 build_classifier(
@@ -182,11 +187,16 @@ def fit_classifier(
     seed: int,
     n_jobs: int,
     early_stopping_metric: str = "logloss",
-) -> tuple[ColumnFilter, XGBClassifier]:
-    """Fit the column filter and the classifier, with early stopping on the validation set."""
-    column_filter = build_column_filter(preprocessing_cfg).fit(X_train)
-    Xtr = column_filter.transform(X_train)
-    Xva = column_filter.transform(X_val)
+) -> tuple[Pipeline, XGBClassifier]:
+    """Fit the preprocessing and the classifier, with early stopping on the validation set.
+
+    The preprocessing (column filter, optional feature selection) is fitted on the training
+    data only; the validation set is merely transformed.
+    """
+    preprocessor = build_preprocessor(preprocessing_cfg, seed=seed, n_jobs=n_jobs)
+    preprocessor.fit(X_train, y_train)
+    Xtr = preprocessor.transform(X_train)
+    Xva = preprocessor.transform(X_val)
 
     classifier = build_classifier(
         {k: v for k, v in params.items() if k != "n_estimators"},
@@ -203,7 +213,7 @@ def fit_classifier(
         Xtr.shape[1],
         getattr(classifier, "best_iteration", "n/a"),
     )
-    return column_filter, classifier
+    return preprocessor, classifier
 
 
 def select_threshold(y_true: Any, proba: Any, beta: float = 1.0) -> tuple[float, float]:
@@ -226,7 +236,7 @@ def select_threshold(y_true: Any, proba: Any, beta: float = 1.0) -> tuple[float,
 class ModelBundle:
     """Everything required to score new data: preprocessing, model and decision threshold."""
 
-    column_filter: ColumnFilter
+    preprocessor: Pipeline
     model: XGBClassifier
     threshold: float
     feature_names_in: list[str]
@@ -236,7 +246,7 @@ class ModelBundle:
         absent = [c for c in self.feature_names_in if c not in X.columns]
         if absent:
             raise ValueError(f"Input is missing {len(absent)} expected column(s): {absent[:10]}")
-        return self.column_filter.transform(X[self.feature_names_in])
+        return self.preprocessor.transform(X[self.feature_names_in])
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         """Probability of fault for each row."""
@@ -250,7 +260,8 @@ class ModelBundle:
     def feature_importance(self, importance_type: str = "gain") -> pd.Series:
         """Importance of every retained feature, sorted in decreasing order."""
         scores = self.model.get_booster().get_score(importance_type=importance_type)
-        series = pd.Series(scores, dtype=float).reindex(self.column_filter.columns_out_)
+        used = list(self.model.feature_names_in_)
+        series = pd.Series(scores, dtype=float).reindex(used)
         return series.fillna(0.0).sort_values(ascending=False).rename(importance_type)
 
     def save(self, path: str | Path) -> Path:

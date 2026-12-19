@@ -69,6 +69,17 @@ def validate_config(cfg: dict[str, Any]) -> None:
     if cfg["model"].get("early_stopping_metric", "logloss") not in {"logloss", "auc", "aucpr"}:
         raise ValueError("model.early_stopping_metric must be 'logloss', 'auc' or 'aucpr'")
 
+    selection = cfg["preprocessing"].get("feature_selection") or {}
+    if selection.get("enabled", False) and int(selection.get("top_k", 0)) < 1:
+        raise ValueError("preprocessing.feature_selection.top_k must be at least 1")
+
+    bootstrap = (cfg.get("evaluation") or {}).get("bootstrap") or {}
+    if bootstrap.get("enabled", False):
+        if int(bootstrap.get("n_boot", 1000)) < 100:
+            raise ValueError("evaluation.bootstrap.n_boot must be at least 100")
+        if not 0 < float(bootstrap.get("confidence", 0.95)) < 1:
+            raise ValueError("evaluation.bootstrap.confidence must be in (0, 1)")
+
     if cfg["threshold"]["beta"] <= 0:
         raise ValueError("threshold.beta must be positive")
 

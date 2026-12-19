@@ -40,6 +40,22 @@ def _log_metrics(name: str, m: dict[str, Any]) -> None:
         m["f1"],
         m["mcc"],
     )
+    boot = m.get("bootstrap")
+    if boot:
+        auc, ap = boot["metrics"]["roc_auc"], boot["metrics"]["average_precision"]
+        logger.info(
+            "%-5s | %.0f%% bootstrap interval | AUC [%.3f, %.3f] | AP [%.3f, %.3f]",
+            name,
+            100 * boot["confidence"],
+            auc["lower"],
+            auc["upper"],
+            ap["lower"],
+            ap["upper"],
+        )
+
+
+def _bootstrap_cfg(cfg: dict[str, Any]) -> dict[str, Any] | None:
+    return (cfg.get("evaluation") or {}).get("bootstrap")
 
 
 def _make_splits(cfg: dict[str, Any], seed: int) -> tuple[Any, Splits]:
@@ -109,7 +125,7 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
         params.update({k: v for k, v in tuned.items() if k != "n_estimators"})
 
     # 3. Final fit with early stopping on the validation set -----------------
-    column_filter, classifier = fit_classifier(
+    preprocessor, classifier = fit_classifier(
         splits.train.X,
         splits.train.y,
         splits.val.X,
@@ -125,7 +141,7 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
     )
 
     bundle = ModelBundle(
-        column_filter=column_filter,
+        preprocessor=preprocessor,
         model=classifier,
         threshold=0.5,
         feature_names_in=list(splits.train.X.columns),
@@ -136,7 +152,7 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
             "scikit_learn": sklearn.__version__,
             "pandas": pd.__version__,
             "n_features_in": len(splits.train.X.columns),
-            "n_features_used": len(column_filter.columns_out_),
+            "n_features_used": len(classifier.feature_names_in_),
             "best_iteration": getattr(classifier, "best_iteration", None),
         },
     )
@@ -155,8 +171,15 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
     }
     predictions_test = None
     for name, part in splits.items():
-        plots = figures_dir if name != "train" else None
-        split_metrics, proba = evaluate_split(bundle, part, name, plots)
+        is_train = name == "train"
+        split_metrics, proba = evaluate_split(
+            bundle,
+            part,
+            name,
+            None if is_train else figures_dir,
+            bootstrap_cfg=None if is_train else _bootstrap_cfg(cfg),
+            seed=seed,
+        )
         metrics[name] = split_metrics
         _log_metrics(name, split_metrics)
         if name == "test":
@@ -169,6 +192,14 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
                 index=part.X.index,
             )
             predictions_test.index.name = "row_id"
+
+    column_filter = preprocessor.named_steps["filter"]
+    selector = preprocessor.named_steps.get("select")
+    logger.info(
+        "Features: %d after filtering, %d used by the model",
+        len(column_filter.columns_out_),
+        len(classifier.feature_names_in_),
+    )
 
     importance = bundle.feature_importance("gain")
     plot_feature_importance(importance, figures_dir / "feature_importance.png")
@@ -188,6 +219,14 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
             "preprocessing": {
                 "dropped_for_missing_values": column_filter.dropped_missing_,
                 "dropped_as_constant": column_filter.dropped_constant_,
+                "n_features_after_filter": len(column_filter.columns_out_),
+                "feature_selection": {
+                    "enabled": selector is not None,
+                    "top_k": None if selector is None else int(selector.top_k),
+                    "selected_features": (
+                        None if selector is None else list(selector.columns_out_)
+                    ),
+                },
             },
             "metadata": bundle.metadata,
         },
@@ -218,7 +257,14 @@ def run_evaluation(
     part = getattr(splits, split_name)
 
     out_dir = ensure_dir(resolve_path(cfg["output"]["reports_dir"]) / "evaluation")
-    metrics, _ = evaluate_split(bundle, part, split_name, out_dir / "figures")
+    metrics, _ = evaluate_split(
+        bundle,
+        part,
+        split_name,
+        out_dir / "figures",
+        bootstrap_cfg=_bootstrap_cfg(cfg) if split_name != "train" else None,
+        seed=seed,
+    )
     save_json(metrics, out_dir / f"metrics_{split_name}.json")
     _log_metrics(split_name, metrics)
     return metrics
