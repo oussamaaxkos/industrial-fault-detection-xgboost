@@ -2,6 +2,8 @@
 
 Projet de machine learning de bout en bout pour la détection de défauts de fabrication à partir de mesures de capteurs. Le modèle est un classifieur XGBoost entraîné sur le jeu de données réel SECOM (procédé de fabrication de semi-conducteurs), avec un pipeline reproductible : chargement, préprocessing sans fuite de données, recherche d'hyperparamètres, choix du seuil de décision, évaluation et export du modèle.
 
+> **Statut : projet en cours de développement. Le modèle est en cours d'optimisation et ses performances actuelles sont encore insuffisantes (voir les [résultats](#résultats-sur-secom)).**
+
 ## Table des matières
 
 1. [Contexte et objectifs](#1-contexte-et-objectifs)
@@ -238,6 +240,10 @@ Après un entraînement, les fichiers suivants sont générés :
 | `reports/predictions_test.csv` | Probabilité de défaut et prédiction pour chaque lot du jeu de test |
 | `reports/figures/` | Courbes ROC et précision-rappel, matrices de confusion, importance des variables |
 
+### **PROJET EN COURS DE DÉVELOPPEMENT : OPTIMISATION DU MODÈLE EN COURS**
+
+**Le défi actuel est d'améliorer les performances de détection du modèle. Avec un découpage chronologique strict, il ne se distingue pas encore du hasard : les résultats ci-dessous sont un point de départ, pas un résultat final.**
+
 ### Résultats sur SECOM
 
 **Première exécution (référence)** : découpage chronologique, sans sélection de capteurs, 444 capteurs conservés après filtrage, 93 arbres. Jeux de validation et de test : 17 et 9 défauts.
@@ -248,14 +254,24 @@ Après un entraînement, les fichiers suivants sont générés :
 | Validation | 0,521 | 0,086 | 0,098 | 0,647 | 0,171 | 0,095 |
 | Test | 0,453 | 0,037 | 0,034 | 0,444 | 0,063 | -0,021 |
 
-Lecture : l'AUC vaut 1,0 à l'entraînement mais environ 0,5 en validation et au test. Le modèle de référence mémorise l'entraînement et ne généralise pas aux lots futurs. Avec 9 défauts, l'AUC de test (0,453) n'est pas statistiquement distinguable du hasard. Ce comportement est connu sur SECOM : jeu très bruité, 590 capteurs pour 104 défauts et forte dérive temporelle.
+Lecture : l'AUC vaut 1,0 à l'entraînement mais environ 0,5 en validation et au test. Le modèle de référence mémorise l'entraînement et ne généralise pas aux lots futurs. Avec 9 défauts, l'AUC de test (0,453) n'est pas statistiquement distinguable du hasard. Ce comportement est fréquemment rapporté sur SECOM : jeu très bruité, 590 capteurs pour 104 défauts, procédé susceptible de dériver dans le temps.
 
-**Configuration actuelle** (sélection de 40 capteurs, espace de recherche régularisé, intervalles bootstrap) : à compléter après exécution de `python scripts/train.py`, à partir de `reports/metrics.json`.
+**Configuration actuelle** : sélection de 40 capteurs parmi les 444 conservés après filtrage, espace de recherche régularisé, 185 arbres, intervalles bootstrap. La recherche d'hyperparamètres dure environ 5 minutes, contre environ 12 minutes sans sélection (exécution sur Google Colab).
 
 | Jeu | ROC AUC [IC 95 %] | PR AUC [IC 95 %] | Précision | Rappel | F1 | MCC |
 |---|---|---|---|---|---|---|
-| Validation | à compléter | à compléter | à compléter | à compléter | à compléter | à compléter |
-| Test | à compléter | à compléter | à compléter | à compléter | à compléter | à compléter |
+| Entraînement | 0,997 | 0,947 | 0,119 | 1,000 | 0,213 | 0,228 |
+| Validation | 0,549 [0,422 ; 0,675] | 0,086 [0,052 ; 0,166] | 0,095 | 0,529 | 0,161 | 0,071 |
+| Test | 0,483 [0,381 ; 0,586] | 0,038 [0,020 ; 0,073] | 0,028 | 0,333 | 0,051 | -0,051 |
+
+Lecture :
+
+- Les intervalles de confiance de l'AUC contiennent 0,5 en validation comme au test : le modèle n'est pas distinguable du hasard.
+- La précision moyenne (PR AUC) est égale au taux de défauts (7,2 % en validation, 3,8 % au test), ce qui correspond à un classifieur aléatoire.
+- La précision (0,095 en validation, 0,028 au test) est du même ordre que le taux de défauts : environ 9 alertes sur 10 sont de fausses alertes en validation, et davantage au test.
+- Par rapport à la première exécution, les écarts d'AUC (0,521 vers 0,549 en validation, 0,453 vers 0,483 au test) sont très inférieurs à la largeur des intervalles : la sélection de capteurs et la régularisation n'ont pas produit d'amélioration démontrable.
+- Le surapprentissage persiste : l'AUC d'entraînement reste proche de 1 (0,997) malgré seulement 40 capteurs.
+- Les expériences de diagnostic de la section 6.7 (découpage aléatoire, sans sélection) ne sont pas encore documentées ici.
 
 Pour conclure qu'un modèle apporte une information réelle, la borne basse de l'intervalle de l'AUC doit rester au-dessus de 0,5. Les intervalles reflètent uniquement l'incertitude liée à la taille du jeu évalué, pas la variabilité due à l'entraînement du modèle. Les valeurs exactes dépendent de la version des bibliothèques et du découpage (voir section 10).
 
