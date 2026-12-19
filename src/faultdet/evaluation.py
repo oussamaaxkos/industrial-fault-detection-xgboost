@@ -62,6 +62,82 @@ def compute_metrics(y_true: Any, proba: Any, threshold: float) -> dict[str, Any]
     }
 
 
+BOOTSTRAP_METRICS = ("roc_auc", "average_precision", "precision", "recall", "f1", "mcc")
+
+
+def bootstrap_metrics(
+    y_true: Any,
+    proba: Any,
+    threshold: float,
+    n_boot: int = 1000,
+    confidence: float = 0.95,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Percentile bootstrap confidence intervals for the main metrics.
+
+    Rows are resampled with replacement and every metric is recomputed on each resample;
+    the interval is made of the corresponding quantiles. Resamples containing a single
+    class are skipped because most metrics are undefined for them.
+
+    The interval only reflects the sampling uncertainty of the evaluated set (it is wide
+    when there are few faults). It does not capture the variability due to model fitting.
+    """
+    if n_boot < 1:
+        raise ValueError("n_boot must be at least 1.")
+    if not 0.0 < confidence < 1.0:
+        raise ValueError("confidence must be in (0, 1).")
+
+    y = np.asarray(y_true).astype(int)
+    p = np.asarray(proba, dtype=float)
+    n = len(y)
+    rng = np.random.default_rng(seed)
+    samples: dict[str, list[float]] = {name: [] for name in BOOTSTRAP_METRICS}
+
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        yb, pb = y[idx], p[idx]
+        if yb.min() == yb.max():
+            continue
+        pred = pb >= threshold
+        tp = float(np.sum(pred & (yb == 1)))
+        fp = float(np.sum(pred & (yb == 0)))
+        fn = float(np.sum(~pred & (yb == 1)))
+        tn = float(np.sum(~pred & (yb == 0)))
+        precision = tp / (tp + fp) if tp + fp > 0 else 0.0
+        recall = tp / (tp + fn) if tp + fn > 0 else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall > 0 else 0.0
+        denom = np.sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
+        mcc = (tp * tn - fp * fn) / denom if denom > 0 else 0.0
+
+        samples["roc_auc"].append(float(roc_auc_score(yb, pb)))
+        samples["average_precision"].append(float(average_precision_score(yb, pb)))
+        samples["precision"].append(precision)
+        samples["recall"].append(recall)
+        samples["f1"].append(f1)
+        samples["mcc"].append(float(mcc))
+
+    n_valid = len(samples["roc_auc"])
+    alpha = (1.0 - confidence) / 2.0
+    summary: dict[str, Any] = {}
+    for name, values in samples.items():
+        if values:
+            arr = np.asarray(values)
+            summary[name] = {
+                "mean": float(arr.mean()),
+                "lower": float(np.quantile(arr, alpha)),
+                "upper": float(np.quantile(arr, 1.0 - alpha)),
+            }
+        else:
+            summary[name] = {"mean": float("nan"), "lower": float("nan"), "upper": float("nan")}
+
+    return {
+        "n_boot": int(n_boot),
+        "n_valid_resamples": int(n_valid),
+        "confidence": float(confidence),
+        "metrics": summary,
+    }
+
+
 def _finalise(fig: plt.Figure, path: Path) -> None:
     fig.tight_layout()
     fig.savefig(path, dpi=150)
@@ -139,10 +215,26 @@ def evaluate_split(
     split: Split,
     name: str,
     figures_dir: str | Path | None = None,
+    bootstrap_cfg: dict[str, Any] | None = None,
+    seed: int = 42,
 ) -> tuple[dict[str, Any], np.ndarray]:
-    """Score a split, compute the metrics and optionally save the diagnostic figures."""
+    """Score a split, compute the metrics and optionally save figures and bootstrap intervals.
+
+    Bootstrap intervals are computed when `bootstrap_cfg` is given with `enabled: true`
+    and the split contains both classes.
+    """
     proba = bundle.predict_proba(split.X)
     metrics = compute_metrics(split.y, proba, bundle.threshold)
+
+    if bootstrap_cfg and bootstrap_cfg.get("enabled", False) and split.y.nunique() == 2:
+        metrics["bootstrap"] = bootstrap_metrics(
+            split.y,
+            proba,
+            bundle.threshold,
+            n_boot=int(bootstrap_cfg.get("n_boot", 1000)),
+            confidence=float(bootstrap_cfg.get("confidence", 0.95)),
+            seed=seed,
+        )
 
     if figures_dir is not None and split.y.nunique() == 2:
         directory = ensure_dir(figures_dir)
