@@ -1,0 +1,14 @@
+# Experiment: keep the 80 most informative sensors instead of the default number.
+extends: config.yaml
+
+preprocessing:
+  feature_selection:
+    enabled: true
+    top_k: 80
+
+backtest:
+  output_dir: reports/comparison_top_k_80
+
+output:
+  models_dir: models/top_k_80
+  reports_dir: reports/top_k_80

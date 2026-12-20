@@ -1,0 +1,14 @@
+# Experiment: keep the 20 most informative sensors instead of the default number.
+extends: config.yaml
+
+preprocessing:
+  feature_selection:
+    enabled: true
+    top_k: 20
+
+backtest:
+  output_dir: reports/comparison_top_k_20
+
+output:
+  models_dir: models/top_k_20
+  reports_dir: reports/top_k_20

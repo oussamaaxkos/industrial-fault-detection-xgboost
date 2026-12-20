@@ -8,6 +8,9 @@ preprocessing:
   feature_selection:
     enabled: false
 
+backtest:
+  output_dir: reports/comparison_no_selection
+
 output:
   models_dir: models/no_selection
   reports_dir: reports/no_selection

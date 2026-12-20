@@ -1,0 +1,19 @@
+# Experiment: remove the sensors whose distribution drifts over time, before the selection.
+#
+# The drift score of a sensor compares its distribution in the older and in the more recent
+# half of the training rows (Kolmogorov-Smirnov statistic, or change of the missing value
+# rate). Sensors above max_ks are removed, within the limit of max_drop_ratio.
+extends: config.yaml
+
+preprocessing:
+  drift_filter:
+    enabled: true
+    max_ks: 0.3
+    max_drop_ratio: 0.5
+
+backtest:
+  output_dir: reports/comparison_drift
+
+output:
+  models_dir: models/drift
+  reports_dir: reports/drift

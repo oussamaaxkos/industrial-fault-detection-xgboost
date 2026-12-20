@@ -27,12 +27,16 @@ split:
 preprocessing:
   max_missing_ratio: 0.5         # drop features with a higher share of missing values
   drop_constant: true            # drop features with a single distinct value
+  drift_filter:
+    enabled: false               # remove sensors whose distribution changes over time (see README)
+    max_ks: 0.3                  # drift score above which a sensor is removed (0 to 1)
+    max_drop_ratio: 0.5          # never remove more than this share of the sensors
   feature_selection:
     enabled: true                # keep only the most informative sensors (fitted on train only)
     top_k: 40                    # number of sensors kept, ranked by XGBoost gain importance
 
 model:
-  type: xgboost                  # xgboost | logistic_regression | random_forest | extra_trees
+  type: xgboost                  # xgboost | logistic_regression | random_forest | extra_trees | ensemble
   n_estimators_max: 2000         # upper bound, the effective number is set by early stopping
   early_stopping_rounds: 50
   early_stopping_metric: logloss # logloss | auc | aucpr (monitored on the validation set)
@@ -61,6 +65,9 @@ model:
       min_samples_leaf: 5
       max_features: sqrt
 
+  ensemble:                      # ensemble = mean of the XGBoost and random forest probabilities
+    xgboost_n_estimators: 200    # fixed number of trees of the XGBoost member (no early stopping)
+
 tuning:
   enabled: true
   n_iter: 40                     # number of sampled configurations
@@ -78,7 +85,7 @@ evaluation:
     confidence: 0.95
 
 backtest:                        # rolling-origin comparison of the model types
-  models: [xgboost, logistic_regression, random_forest, extra_trees]
+  models: [xgboost, logistic_regression, random_forest, extra_trees, ensemble]
   n_folds: 5                     # number of successive out-of-time test blocks
   initial_train_fraction: 0.4    # share of the oldest rows used by the first training window
   xgboost_n_estimators: 200      # fixed number of trees (no validation set for early stopping)

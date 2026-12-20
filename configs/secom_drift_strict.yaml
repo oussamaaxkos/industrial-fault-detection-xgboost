@@ -1,0 +1,18 @@
+# Experiment: stricter drift filter (lower threshold than secom_drift.yaml).
+#
+# If the default threshold removes few sensors, this variant removes more of them. Compare the
+# number of removed sensors in the logs and the metrics of the two experiments.
+extends: config.yaml
+
+preprocessing:
+  drift_filter:
+    enabled: true
+    max_ks: 0.15
+    max_drop_ratio: 0.5
+
+backtest:
+  output_dir: reports/comparison_drift_strict
+
+output:
+  models_dir: models/drift_strict
+  reports_dir: reports/drift_strict
