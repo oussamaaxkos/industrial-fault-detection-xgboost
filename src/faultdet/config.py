@@ -66,7 +66,9 @@ def validate_config(cfg: dict[str, Any]) -> None:
     if not 0 <= cfg["preprocessing"]["max_missing_ratio"] <= 1:
         raise ValueError("preprocessing.max_missing_ratio must be in [0, 1]")
 
-    supported = ("xgboost", "logistic_regression", "random_forest", "extra_trees")
+    from faultdet.model import SUPPORTED_MODELS  # local import: avoids loading XGBoost eagerly
+
+    supported = SUPPORTED_MODELS
     if cfg["model"].get("type", "xgboost") not in supported:
         raise ValueError(f"model.type must be one of {supported}")
 
@@ -86,6 +88,13 @@ def validate_config(cfg: dict[str, Any]) -> None:
     selection = cfg["preprocessing"].get("feature_selection") or {}
     if selection.get("enabled", False) and int(selection.get("top_k", 0)) < 1:
         raise ValueError("preprocessing.feature_selection.top_k must be at least 1")
+
+    drift = cfg["preprocessing"].get("drift_filter") or {}
+    if drift.get("enabled", False):
+        if not 0 < float(drift.get("max_ks", 0.3)) <= 1:
+            raise ValueError("preprocessing.drift_filter.max_ks must be in (0, 1]")
+        if not 0 <= float(drift.get("max_drop_ratio", 0.5)) < 1:
+            raise ValueError("preprocessing.drift_filter.max_drop_ratio must be in [0, 1)")
 
     bootstrap = (cfg.get("evaluation") or {}).get("bootstrap") or {}
     if bootstrap.get("enabled", False):

@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy.stats import ks_2samp
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
@@ -160,6 +161,84 @@ class FeatureSelector(BaseEstimator, TransformerMixin):
         return np.asarray(self.columns_out_, dtype=object)
 
 
+class DriftFilter(BaseEstimator, TransformerMixin):
+    """Remove the sensors whose distribution changes over time.
+
+    The training rows, assumed to be in chronological order, are cut in two halves (older and
+    more recent). For every sensor, the drift score is the largest of two quantities: the
+    Kolmogorov-Smirnov statistic between the two halves (0 = identical distributions, 1 =
+    disjoint) and the change in the share of missing values. Sensors whose score exceeds
+    `max_ks` are removed, most drifting first, without ever removing more than
+    `max_drop_ratio` of the columns.
+
+    The idea is that a sensor whose behaviour changes between the past and the recent period
+    gives relations learned on the past that do not hold on the future. The statistics are
+    computed in `fit` only. With a random (non chronological) split, the two halves are
+    interchangeable and almost nothing is removed.
+    """
+
+    def __init__(self, max_ks: float = 0.3, max_drop_ratio: float = 0.5, min_values: int = 20):
+        self.max_ks = max_ks
+        self.max_drop_ratio = max_drop_ratio
+        self.min_values = min_values
+
+    def fit(self, X: pd.DataFrame, y: Any = None) -> DriftFilter:
+        X = _as_frame(X, getattr(self, "columns_in_", None))
+        n_rows = len(X)
+        columns = list(X.columns)
+        scores = pd.Series(0.0, index=columns)
+
+        if n_rows >= 2 * self.min_values:
+            half = n_rows // 2
+            early, late = X.iloc[:half], X.iloc[half:]
+            missing_shift = (early.isna().mean() - late.isna().mean()).abs()
+            for column in columns:
+                a = early[column].dropna().to_numpy()
+                b = late[column].dropna().to_numpy()
+                ks = 0.0
+                if len(a) >= self.min_values and len(b) >= self.min_values:
+                    ks = float(ks_2samp(a, b).statistic)
+                scores[column] = max(ks, float(missing_shift[column]))
+        else:
+            logger.warning("Too few rows (%d) to measure the drift; no sensor removed.", n_rows)
+
+        ranked = scores.sort_values(ascending=False, kind="stable")
+        drifting = ranked[ranked > self.max_ks]
+        max_drop = int(np.floor(self.max_drop_ratio * len(columns)))
+        dropped = set(drifting.index[:max_drop])
+        if len(drifting) > max_drop:
+            logger.warning(
+                "%d sensors exceed the drift threshold; only the %d most drifting are removed.",
+                len(drifting),
+                max_drop,
+            )
+
+        self.columns_in_ = columns
+        self.columns_out_ = [c for c in columns if c not in dropped]
+        self.dropped_ = [c for c in ranked.index if c in dropped]
+        self.scores_ = ranked
+        logger.info(
+            "Drift filter: %d of %d sensors removed (max drift score %.3f, threshold %.2f)",
+            len(dropped),
+            len(columns),
+            float(ranked.iloc[0]) if len(ranked) else 0.0,
+            self.max_ks,
+        )
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        check_is_fitted(self, "columns_out_")
+        X = _as_frame(X, self.columns_in_)
+        absent = [c for c in self.columns_out_ if c not in X.columns]
+        if absent:
+            raise ValueError(f"Input is missing {len(absent)} expected column(s): {absent[:10]}")
+        return X.loc[:, self.columns_out_]
+
+    def get_feature_names_out(self, input_features: Any = None) -> np.ndarray:
+        check_is_fitted(self, "columns_out_")
+        return np.asarray(self.columns_out_, dtype=object)
+
+
 def build_column_filter(preprocessing_cfg: dict[str, Any]) -> ColumnFilter:
     """Create a ColumnFilter from the `preprocessing` section of the configuration."""
     return ColumnFilter(
@@ -176,7 +255,8 @@ def build_preprocessor(
 ) -> Pipeline:
     """Create the preprocessing pipeline.
 
-    Steps: `filter` (column filter), `select` (optional feature selection) and, for the
+    Steps: `filter` (column filter), `drift` (optional removal of drifting sensors), `select`
+    (optional feature selection) and, for the
     models that cannot handle missing values natively, `impute` (median) and, for the
     logistic regression, `scale` (standardisation). XGBoost needs neither: it learns a
     default direction for missing values and is insensitive to the scale of the features.
@@ -184,6 +264,17 @@ def build_preprocessor(
     All steps are fitted on the training data only and keep the pandas column names.
     """
     steps: list[tuple[str, Any]] = [("filter", build_column_filter(preprocessing_cfg))]
+    drift = preprocessing_cfg.get("drift_filter") or {}
+    if drift.get("enabled", False):
+        steps.append(
+            (
+                "drift",
+                DriftFilter(
+                    max_ks=float(drift.get("max_ks", 0.3)),
+                    max_drop_ratio=float(drift.get("max_drop_ratio", 0.5)),
+                ),
+            )
+        )
     selection = preprocessing_cfg.get("feature_selection") or {}
     if selection.get("enabled", False):
         steps.append(
