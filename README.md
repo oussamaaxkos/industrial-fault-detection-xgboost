@@ -67,13 +67,14 @@ Le pipeline est entièrement piloté par `configs/config.yaml`.
 | Découpage | Chronologique 70 % / 15 % / 15 % (entraînement / validation / test) | Reproduit le déploiement réel (prédire le futur à partir du passé) et évite la fuite temporelle |
 | Préprocessing | Suppression des capteurs constants et de ceux ayant plus de 50 % de valeurs manquantes, calculée sur l'entraînement uniquement | Pas de fuite de données ; XGBoost gère nativement les valeurs manquantes restantes, aucune imputation n'est nécessaire |
 | Sélection de capteurs | Conservation des 40 capteurs les plus informatifs (gain d'un petit modèle XGBoost peu profond), recalculée sur l'entraînement uniquement et dans chaque pli de la validation croisée | Avec une centaine de défauts pour 590 capteurs, un modèle complexe mémorise le bruit ; réduire la dimension limite le surapprentissage |
+| Filtre de dérive (optionnel, désactivé par défaut) | Comparaison de la distribution de chaque capteur entre la première et la seconde moitié des lots d'entraînement (statistique de Kolmogorov-Smirnov, ou variation du taux de valeurs manquantes) ; suppression des capteurs au-dessus d'un seuil, dans la limite de 50 % des capteurs | Le procédé change au cours du temps : les relations apprises sur un capteur qui dérive ne valent plus pour les lots futurs. À valider par l'évaluation glissante |
 | Déséquilibre | `scale_pos_weight` = nombre de négatifs / nombre de positifs | Pondère les erreurs sur la classe rare sans rééchantillonner |
 | Hyperparamètres | Recherche aléatoire (40 tirages par défaut) dans un espace orienté vers des modèles simples et régularisés (arbres de profondeur 2 à 4, poids minimal élevé, forte pénalité L2), validation croisée à fenêtre extensible, score = précision moyenne (aire sous la courbe précision-rappel) | La validation croisée respecte la chronologie ; le score est adapté aux classes rares ; le préprocessing (filtre et sélection) est réajusté dans chaque pli |
 | Entraînement final | Arrêt anticipé sur la logloss du jeu de validation (patience de 50 itérations) | Évite le surapprentissage. La logloss est plus stable que l'AUC ou l'AUC-PR quand la validation contient très peu de défauts |
 | Seuil de décision | Maximisation du score F-bêta sur le jeu de validation (bêta = 1 par défaut) | Le seuil de 0,5 est inadapté aux classes déséquilibrées ; un bêta supérieur à 1 favorise la détection des défauts |
 | Évaluation | Jeu de test jamais utilisé pour l'entraînement, l'arrêt anticipé ou le choix du seuil | Estimation non biaisée de la performance |
 | Incertitude | Intervalles de confiance à 95 % par bootstrap (1 000 rééchantillonnages) sur les métriques de validation et de test | Avec une dizaine de défauts par jeu, les métriques ponctuelles sont très instables ; l'intervalle indique si un résultat se distingue du hasard |
-| Comparaison de modèles | Évaluation chronologique glissante (5 blocs successifs), prédictions hors période regroupées, métriques indépendantes du seuil (ROC AUC, PR AUC), intervalles bootstrap, hyperparamètres par défaut identiques pour tous | Un seul jeu de test ne contient que quelques défauts et ne permet pas de classer des modèles ; regrouper les blocs multiplie le nombre de défauts évalués (environ 65 sur SECOM) |
+| Comparaison de modèles | Quatre modèles (XGBoost, régression logistique, forêt aléatoire, extra trees) et un ensemble XGBoost + forêt (moyenne des probabilités). Évaluation chronologique glissante (5 blocs successifs), prédictions hors période regroupées, métriques indépendantes du seuil (ROC AUC, PR AUC), intervalles bootstrap, hyperparamètres par défaut identiques pour tous | Un seul jeu de test ne contient que quelques défauts et ne permet pas de classer des modèles ; regrouper les blocs multiplie le nombre de défauts évalués (environ 65 sur SECOM) |
 | Interprétation | Importance des variables (gain pour XGBoost, coefficients pour la régression logistique, impureté pour les forêts) | Identifier les capteurs les plus liés aux défauts |
 
 Pourquoi ne pas utiliser l'exactitude (accuracy) : un modèle qui prédit toujours « conforme » obtient environ 93 % d'exactitude sur SECOM tout en ne détectant aucun défaut. Les métriques suivies sont donc :
@@ -90,7 +91,7 @@ Pourquoi ne pas utiliser l'exactitude (accuracy) : un modèle qui prédit toujou
 industrial-fault-detection-xgboost/
 ├── README.md
 ├── LICENSE
-├── Makefile                      # Raccourcis : install, download, train, compare, diagnostics, test, smoke
+├── Makefile                      # Raccourcis : install, download, train, compare, experiments, diagnostics, test, smoke
 ├── pyproject.toml                # Métadonnées du paquet et configuration pytest / ruff
 ├── requirements.txt              # Dépendances d'exécution
 ├── requirements-dev.txt          # Dépendances de développement
@@ -98,6 +99,10 @@ industrial-fault-detection-xgboost/
 │   ├── config.yaml               # Configuration principale
 │   ├── secom_stratified.yaml     # Diagnostic : découpage aléatoire au lieu de chronologique
 │   ├── secom_no_selection.yaml   # Ablation : sans sélection de capteurs
+│   ├── secom_top_k_20.yaml       # Expérience : 20 capteurs sélectionnés
+│   ├── secom_top_k_80.yaml       # Expérience : 80 capteurs sélectionnés
+│   ├── secom_drift.yaml          # Expérience : filtre de dérive (seuil 0,30)
+│   ├── secom_drift_strict.yaml   # Expérience : filtre de dérive plus strict (seuil 0,15)
 │   └── synthetic.yaml            # Configuration du test de bout en bout (hérite de config.yaml)
 ├── data/
 │   └── raw/                      # Données téléchargées (non versionnées)
@@ -107,6 +112,7 @@ industrial-fault-detection-xgboost/
 │   ├── download_data.py          # Téléchargement du jeu de données SECOM
 │   ├── train.py                  # Entraînement et rapports (option --model-type)
 │   ├── compare_models.py         # Comparaison de modèles par évaluation chronologique glissante
+│   ├── run_experiments.py        # Comparaison de plusieurs variantes du pipeline et de modèles
 │   ├── evaluate.py               # Réévaluation d'un modèle sauvegardé
 │   ├── predict.py                # Prédiction sur de nouvelles mesures (CSV)
 │   └── generate_synthetic.py     # Génération de données synthétiques pour tests rapides
@@ -114,7 +120,7 @@ industrial-fault-detection-xgboost/
 │   └── faultdet/
 │       ├── config.py             # Chargement et validation de la configuration
 │       ├── data.py               # Téléchargement, chargement, profilage, découpage
-│       ├── features.py           # Filtre de colonnes et sélection de capteurs (ajustés sur l'entraînement)
+│       ├── features.py           # Filtre de colonnes, filtre de dérive, sélection de capteurs (ajustés sur l'entraînement)
 │       ├── model.py              # Modèles (XGBoost, régression logistique, forêts), recherche, seuil, ModelBundle
 │       ├── backtest.py           # Évaluation chronologique glissante et comparaison de modèles
 │       ├── evaluation.py         # Métriques, intervalles bootstrap et figures
@@ -160,7 +166,7 @@ python scripts/train.py --no-tuning    # entraînement rapide sans recherche d'h
 python scripts/train.py --model-type random_forest   # autre modèle, résultats dans models/random_forest et reports/random_forest
 ```
 
-Modèles disponibles (`--model-type` ou `model.type` dans la configuration) : `xgboost`, `logistic_regression`, `random_forest`, `extra_trees`. Les modèles autres que XGBoost reçoivent un préprocessing adapté (imputation par la médiane, et standardisation pour la régression logistique) et des poids de classes équilibrés.
+Modèles disponibles (`--model-type` ou `model.type` dans la configuration) : `xgboost`, `logistic_regression`, `random_forest`, `extra_trees`, `ensemble` (moyenne des probabilités d'XGBoost et de la forêt aléatoire, sans recherche d'hyperparamètres). Les modèles autres que XGBoost reçoivent un préprocessing adapté (imputation par la médiane, et standardisation pour la régression logistique) et des poids de classes équilibrés.
 
 Le script charge les données, les découpe, recherche les hyperparamètres, entraîne le modèle, choisit le seuil, évalue sur les jeux de validation et de test, puis écrit les artefacts dans `models/` et `reports/`.
 
@@ -223,6 +229,21 @@ Précautions de lecture :
 - Les intervalles bootstrap traitent les lots comme indépendants. Les lots consécutifs sont en réalité corrélés : les intervalles sont donc plutôt optimistes. Un modèle n'est retenu que si la borne basse de son AUC dépasse nettement 0,5 et si ses résultats restent stables d'un bloc à l'autre (écart-type de l'AUC par pli).
 - Le choix du modèle se fait sur cette comparaison, jamais sur le jeu de test final.
 
+### 6.9 Comparer des variantes du pipeline
+
+```bash
+python scripts/run_experiments.py      # ou : make experiments
+python scripts/run_experiments.py --models xgboost ensemble --configs configs/config.yaml configs/secom_drift.yaml
+```
+
+Le script évalue chaque configuration avec le protocole de la section 6.8 et rassemble tous les résultats dans un seul tableau (`reports/experiments/experiments_summary.md`, plus les versions CSV et JSON). Par défaut, il compare la configuration principale, l'absence de sélection de capteurs, 20 et 80 capteurs sélectionnés, et le filtre de dérive (seuils 0,30 et 0,15), pour XGBoost, la forêt aléatoire et l'ensemble. Compter une dizaine de minutes sur Colab.
+
+Précautions de lecture :
+
+- Comparer une quinzaine de variantes sur les mêmes données avantage la meilleure : son score est légèrement optimiste. Une variante n'est retenue que si son avance dépasse nettement la largeur des intervalles et si elle reste stable d'un bloc à l'autre.
+- Le filtre de dérive suppose que les lots d'entraînement sont dans l'ordre chronologique, ce qui est le cas avec le découpage `temporal`. Les logs indiquent combien de capteurs sont retirés (`Drift filter: ... removed`). Si aucun capteur n'est retiré, le seuil `max_ks` est trop haut pour ces données : comparer avec la variante stricte.
+- `run_summary.json` d'un entraînement avec filtre de dérive contient les 20 capteurs les plus dérivants et leur score.
+
 ## 7. Configuration
 
 Tous les paramètres se trouvent dans `configs/config.yaml`. Un fichier de configuration peut hériter d'un autre avec la clé `extends` (voir `configs/synthetic.yaml` et les configurations de diagnostic).
@@ -235,8 +256,10 @@ Tous les paramètres se trouvent dans `configs/config.yaml`. Un fichier de confi
 | `split` | `val_size`, `test_size` | Proportions des jeux de validation et de test | 0,15 / 0,15 |
 | `preprocessing` | `max_missing_ratio` | Seuil de valeurs manquantes au-delà duquel un capteur est supprimé | 0,5 |
 | `preprocessing` | `drop_constant` | Supprimer les capteurs constants | `true` |
+| `preprocessing` | `drift_filter.enabled`, `drift_filter.max_ks`, `drift_filter.max_drop_ratio` | Supprimer les capteurs dont la distribution dérive dans le temps | `false`, 0,3, 0,5 |
 | `preprocessing` | `feature_selection.enabled`, `feature_selection.top_k` | Ne conserver que les `top_k` capteurs les plus informatifs (ajusté sur l'entraînement) | `true`, 40 |
-| `model` | `type` | Modèle entraîné : `xgboost`, `logistic_regression`, `random_forest` ou `extra_trees` | `xgboost` |
+| `model` | `type` | Modèle entraîné : `xgboost`, `logistic_regression`, `random_forest`, `extra_trees` ou `ensemble` | `xgboost` |
+| `model` | `ensemble.xgboost_n_estimators` | Nombre d'arbres du membre XGBoost de l'ensemble | 200 |
 | `model` | `other_params` | Hyperparamètres par défaut des modèles autres que XGBoost (`params` concerne XGBoost) | voir fichier |
 | `model` | `n_estimators_max` | Nombre maximal d'arbres (l'arrêt anticipé fixe le nombre effectif) | 2000 |
 | `model` | `early_stopping_rounds` | Patience de l'arrêt anticipé | 50 |
@@ -246,7 +269,7 @@ Tous les paramètres se trouvent dans `configs/config.yaml`. Un fichier de confi
 | `tuning` | `enabled`, `n_iter`, `cv_splits`, `scoring` | Recherche aléatoire d'hyperparamètres | actif, 40, 4, `average_precision` |
 | `threshold` | `beta` | Bêta du score F-bêta pour le choix du seuil | 1,0 |
 | `evaluation` | `bootstrap.enabled`, `bootstrap.n_boot`, `bootstrap.confidence` | Intervalles de confiance bootstrap sur les jeux de validation et de test | `true`, 1000, 0,95 |
-| `backtest` | `models`, `n_folds`, `initial_train_fraction`, `xgboost_n_estimators` | Paramètres de la comparaison par évaluation glissante | 4 modèles, 5, 0,4, 200 |
+| `backtest` | `models`, `n_folds`, `initial_train_fraction`, `xgboost_n_estimators` | Paramètres de la comparaison par évaluation glissante | 5 modèles, 5, 0,4, 200 |
 | `output` | `models_dir`, `reports_dir` | Dossiers de sortie | `models`, `reports` |
 
 L'espace de recherche (profondeur, taux d'apprentissage, sous-échantillonnage, régularisation, etc.) est défini dans `src/faultdet/model.py` (`SEARCH_SPACE`).
@@ -324,6 +347,14 @@ Lecture :
 - Le taux de défauts passe d'environ 10 % à 4 % au fil du temps : le procédé n'est pas stationnaire, ce qui explique en partie la difficulté.
 - Précautions : hyperparamètres par défaut (non optimisés), intervalles optimistes car les lots consécutifs sont corrélés, et choix du meilleur de quatre modèles sur les mêmes données, ce qui biaise légèrement son score vers le haut.
 
+### Expériences d'amélioration
+
+À compléter après exécution de `python scripts/run_experiments.py`, à partir de `reports/experiments/experiments_summary.md` (variantes du pipeline et modèles, évaluation chronologique glissante).
+
+| Expérience | Modèle | ROC AUC groupée [IC 95 %] | PR AUC groupée | AUC par pli : moyenne (écart-type) | Signal |
+|---|---|---|---|---|---|
+| à compléter | à compléter | à compléter | à compléter | à compléter | à compléter |
+
 ## 9. Utiliser un autre jeu de données
 
 Le pipeline fonctionne avec n'importe quel fichier CSV de mesures numériques et d'une cible binaire. Dans `configs/config.yaml` :
@@ -356,7 +387,8 @@ Pistes d'amélioration :
 
 - recherche d'hyperparamètres du meilleur modèle à l'intérieur de l'évaluation glissante (validation croisée imbriquée) ;
 - bootstrap par blocs pour tenir compte de l'autocorrélation temporelle des lots ;
-- traitement de la dérive des capteurs (retrait ou normalisation des capteurs dont la distribution change dans le temps) ;
+- pondération des lots récents lors de l'entraînement, pour s'adapter à la dérive du procédé ;
+- normalisation glissante des capteurs plutôt que simple retrait des capteurs qui dérivent ;
 - recherche du nombre optimal de capteurs sélectionnés (`top_k`) dans la validation croisée ;
 - explications locales avec SHAP ;
 - recherche bayésienne d'hyperparamètres (Optuna) ;
@@ -371,7 +403,7 @@ Pistes d'amélioration :
 - Préprocessing, filtrage et sélection de capteurs ajustés uniquement sur l'entraînement, y compris à l'intérieur de la validation croisée (le sélecteur fait partie du pipeline scikit-learn et est recalculé dans chaque pli).
 - Découpage chronologique avec conservation des indices d'origine, ce qui permet de relier chaque prédiction à sa ligne source.
 - Validation de la configuration au chargement, messages d'erreur explicites (colonnes manquantes, jeu de données trop petit, classe unique dans un sous-ensemble).
-- Suite de tests pytest couvrant le chargement, le découpage, le préprocessing et la sélection de capteurs, le seuil, les métriques, les intervalles bootstrap, l'évaluation chronologique glissante, tous les types de modèles et le pipeline complet.
+- Suite de tests pytest couvrant le chargement, le découpage, le préprocessing et la sélection de capteurs, le seuil, les métriques, les intervalles bootstrap, l'évaluation chronologique glissante, le filtre de dérive, tous les types de modèles (dont l'ensemble) et le pipeline complet.
 - Sécurité : le format `joblib` repose sur `pickle`. Ne charger que des modèles de source fiable ; le fichier `xgb_model.json` est le format d'échange sûr.
 
 ## 12. Licence et références
