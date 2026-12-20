@@ -281,3 +281,69 @@ def write_comparison(result: dict[str, Any], output_dir: str | Path) -> Path:
         format_markdown_table(result) + "\n", encoding="utf-8"
     )
     return directory
+
+
+def run_experiments(
+    named_configs: list[tuple[str, dict[str, Any]]],
+    model_types: list[str] | None = None,
+    n_folds: int | None = None,
+    initial_fraction: float | None = None,
+) -> dict[str, Any]:
+    """Run the rolling-origin comparison for several configurations and gather the results.
+
+    Each configuration is a variant of the pipeline (feature selection, drift filter, ...).
+    The result holds one row per (configuration, model type), sorted by pooled ROC AUC.
+    """
+    if not named_configs:
+        raise ValueError("At least one configuration is required.")
+
+    rows: list[dict[str, Any]] = []
+    for name, cfg in named_configs:
+        logger.info("=== Experiment: %s ===", name)
+        result = run_backtest(
+            cfg, model_types=model_types, n_folds=n_folds, initial_fraction=initial_fraction
+        )
+        for summary in result["summary"]:
+            rows.append({"experiment": name, **summary})
+
+    rows.sort(key=lambda r: r["pooled_roc_auc"], reverse=True)
+    return {"n_experiments": len(named_configs), "rows": rows}
+
+
+def format_experiments_table(result: dict[str, Any]) -> str:
+    """Markdown table of all the experiments, best pooled ROC AUC first."""
+    lines = [
+        "| Expérience | Modèle | ROC AUC groupée [IC 95 %] | PR AUC groupée | "
+        "AUC par pli : moyenne (écart-type) | Signal |",
+        "|---|---|---|---|---|---|",
+    ]
+    for r in result["rows"]:
+        lines.append(
+            f"| {r['experiment']} | {r['model']} "
+            f"| {r['pooled_roc_auc']:.3f} [{r['pooled_roc_auc_lower']:.3f} ; "
+            f"{r['pooled_roc_auc_upper']:.3f}] "
+            f"| {r['pooled_average_precision']:.3f} "
+            f"| {r['mean_fold_roc_auc']:.3f} ({r['std_fold_roc_auc']:.3f}) "
+            f"| {'oui' if r['signal_detected'] else 'non'} |"
+        )
+    first = result["rows"][0]
+    lines.append("")
+    lines.append(
+        f"Taux de défauts des blocs de test : {first['fault_rate']:.3f}. "
+        f"{len(result['rows'])} variantes ont été comparées sur les mêmes données : "
+        "la meilleure est avantagée par ce choix et son score est légèrement optimiste. "
+        "Ne retenir une variante que si son avance sur les autres dépasse nettement la largeur "
+        "des intervalles."
+    )
+    return "\n".join(lines)
+
+
+def write_experiments(result: dict[str, Any], output_dir: str | Path) -> Path:
+    """Write the experiments as JSON, CSV and Markdown files."""
+    directory = ensure_dir(resolve_path(output_dir))
+    save_json(result, directory / "experiments.json")
+    pd.DataFrame(result["rows"]).to_csv(directory / "experiments_summary.csv", index=False)
+    (directory / "experiments_summary.md").write_text(
+        format_experiments_table(result) + "\n", encoding="utf-8"
+    )
+    return directory
