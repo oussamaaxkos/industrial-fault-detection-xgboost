@@ -34,6 +34,10 @@ def test_default_params_come_from_the_right_config_section():
     assert default_params(cfg, "xgboost") == {"max_depth": 3}  # n_estimators is set separately
     assert default_params(cfg, "random_forest") == {"max_depth": 6}
     assert default_params(cfg, "logistic_regression") == {}
+    assert default_params(cfg, "ensemble") == {
+        "xgboost": {"max_depth": 3},
+        "random_forest": {"max_depth": 6},
+    }
 
 
 @pytest.mark.parametrize(
@@ -42,6 +46,7 @@ def test_default_params_come_from_the_right_config_section():
         ("xgboost", ["filter"]),
         ("random_forest", ["filter", "impute"]),
         ("extra_trees", ["filter", "impute"]),
+        ("ensemble", ["filter", "impute"]),
         ("logistic_regression", ["filter", "impute", "scale"]),
     ],
 )
@@ -61,7 +66,11 @@ def test_every_model_fits_on_data_with_missing_values(model_type, synthetic_df):
     if model_type != "xgboost":
         assert not Xt.isna().any().any()  # imputed
 
-    params = {"n_estimators": 30} if "forest" in model_type or "trees" in model_type else {}
+    params: dict = {}
+    if model_type in ("random_forest", "extra_trees"):
+        params = {"n_estimators": 30}
+    elif model_type == "ensemble":
+        params = {"random_forest": {"n_estimators": 30}}
     estimator = build_estimator(model_type, params, n_estimators=30, seed=0, n_jobs=1)
     estimator.fit(Xt, y)
     proba = estimator.predict_proba(Xt)[:, 1]
@@ -79,7 +88,9 @@ def test_logistic_regression_inputs_are_standardised(synthetic_df):
     assert np.allclose(Xt.std(ddof=0).median(), 1.0, atol=1e-6)
 
 
-@pytest.mark.parametrize("model_type", ["logistic_regression", "random_forest", "extra_trees"])
+@pytest.mark.parametrize(
+    "model_type", ["logistic_regression", "random_forest", "extra_trees", "ensemble"]
+)
 def test_full_training_with_other_models(model_type, test_config, tmp_path, synthetic_df):
     test_config["model"]["type"] = model_type
     result = run_training(test_config)
@@ -119,3 +130,43 @@ def test_config_rejects_unknown_model_type(test_config):
     test_config["model"]["type"] = "svm"
     with pytest.raises(ValueError, match="model.type"):
         validate_config(test_config)
+
+
+def test_ensemble_averages_the_probabilities_of_its_members(synthetic_df):
+    X = synthetic_df.drop(columns=["target", "timestamp"])
+    y = synthetic_df["target"]
+    Xt = build_preprocessor(BASE_PREPROCESSING, seed=0, n_jobs=1, model_type="ensemble")
+    Xt = Xt.fit_transform(X, y)
+
+    ensemble = build_estimator(
+        "ensemble", {"random_forest": {"n_estimators": 30}}, n_estimators=30, seed=0, n_jobs=1
+    ).fit(Xt, y)
+    members = [est.predict_proba(Xt)[:, 1] for _, est in ensemble.members]
+
+    np.testing.assert_allclose(ensemble.predict_proba(Xt)[:, 1], np.mean(members, axis=0))
+    assert ensemble.predict_proba(Xt).shape == (len(Xt), 2)
+    importance = ensemble.feature_importances_
+    assert importance.shape == (Xt.shape[1],) and importance.sum() == pytest.approx(1.0)
+
+
+def test_ensemble_skips_the_hyperparameter_search(test_config, tmp_path):
+    test_config["model"]["type"] = "ensemble"
+    test_config["tuning"].update(enabled=True, n_iter=2, cv_splits=2)
+    run_training(test_config)
+
+    summary = json.loads((tmp_path / "reports" / "run_summary.json").read_text())
+    assert summary["tuning"] is None
+    assert set(summary["final_params"]) == {"xgboost", "random_forest"}
+
+
+def test_training_with_the_drift_filter(test_config, tmp_path):
+    test_config["preprocessing"]["drift_filter"] = {
+        "enabled": True, "max_ks": 0.25, "max_drop_ratio": 0.5,
+    }
+    result = run_training(test_config)
+
+    summary = json.loads((tmp_path / "reports" / "run_summary.json").read_text())
+    drift = summary["preprocessing"]["drift_filter"]
+    assert drift["enabled"] is True
+    assert "sensor_005" in drift["dropped_sensors"]  # the generator adds a drift on this sensor
+    assert result["metrics"]["test"]["roc_auc"] > 0.55

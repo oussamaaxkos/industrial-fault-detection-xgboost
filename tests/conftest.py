@@ -32,6 +32,7 @@ def test_config(tmp_path, synthetic_csv):
     cfg["backtest"].update(n_folds=3, xgboost_n_estimators=40)
     cfg["model"]["other_params"]["random_forest"]["n_estimators"] = 60
     cfg["model"]["other_params"]["extra_trees"]["n_estimators"] = 60
+    cfg["model"]["ensemble"]["xgboost_n_estimators"] = 40
     cfg["model"]["n_estimators_max"] = 80
     cfg["model"]["early_stopping_rounds"] = 10
     cfg["model"]["n_jobs"] = 2

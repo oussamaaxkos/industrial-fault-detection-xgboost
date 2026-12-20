@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from faultdet.features import ColumnFilter, FeatureSelector, build_preprocessor
+from faultdet.features import ColumnFilter, DriftFilter, FeatureSelector, build_preprocessor
 
 
 @pytest.fixture()
@@ -126,3 +126,82 @@ def test_build_preprocessor_steps_follow_the_config(signal_frame):
     full = build_preprocessor(cfg, seed=0, n_jobs=1).fit(X, y)
     assert [name for name, _ in full.steps] == ["filter", "select"]
     assert full.transform(X).shape[1] <= 4
+
+
+# --------------------------------------------------------------------------- #
+# DriftFilter
+# --------------------------------------------------------------------------- #
+@pytest.fixture()
+def drift_frame():
+    """Chronological rows: `drifting` changes level over time, `shifted_missing` stops reporting."""
+    rng = np.random.default_rng(2)
+    n = 400
+    frame = pd.DataFrame(
+        {
+            "stable_a": rng.normal(size=n),
+            "stable_b": rng.normal(loc=5.0, scale=2.0, size=n),
+            "drifting": rng.normal(size=n) + np.linspace(0.0, 3.0, n),
+            "shifted_missing": rng.normal(size=n),
+        }
+    )
+    frame.loc[n // 2 :, "shifted_missing"] = np.where(
+        rng.random(n - n // 2) < 0.7, np.nan, frame.loc[n // 2 :, "shifted_missing"]
+    )
+    return frame
+
+
+def test_drift_filter_removes_only_the_drifting_sensors(drift_frame):
+    flt = DriftFilter(max_ks=0.3).fit(drift_frame)
+
+    assert set(flt.dropped_) == {"drifting", "shifted_missing"}
+    assert flt.columns_out_ == ["stable_a", "stable_b"]
+    assert flt.scores_["drifting"] > 0.5
+    assert flt.scores_["stable_a"] < 0.15
+    assert list(flt.transform(drift_frame).columns) == ["stable_a", "stable_b"]
+
+
+def test_drift_filter_never_drops_more_than_the_allowed_share(drift_frame):
+    flt = DriftFilter(max_ks=0.05, max_drop_ratio=0.25).fit(drift_frame)
+
+    assert len(flt.dropped_) == 1  # floor(0.25 * 4 columns)
+    assert flt.dropped_[0] in {"drifting", "shifted_missing"}  # the most drifting first
+
+
+def test_drift_filter_statistics_come_from_fit_only(drift_frame):
+    flt = DriftFilter(max_ks=0.3).fit(drift_frame)
+    other = drift_frame.copy()
+    other["drifting"] = 0.0  # changing the data afterwards must not change the selection
+    assert list(flt.transform(other).columns) == flt.columns_out_
+
+
+def test_drift_filter_is_neutral_on_stationary_data():
+    rng = np.random.default_rng(5)
+    frame = pd.DataFrame(rng.normal(size=(500, 12)), columns=[f"s{i}" for i in range(12)])
+    assert DriftFilter(max_ks=0.3).fit(frame).dropped_ == []
+
+
+def test_drift_filter_ignores_tiny_datasets():
+    frame = pd.DataFrame({"a": np.arange(10.0), "b": np.arange(10.0)[::-1]})
+    flt = DriftFilter(max_ks=0.1, min_values=20).fit(frame)
+    assert flt.dropped_ == [] and flt.columns_out_ == ["a", "b"]
+
+
+def test_drift_filter_reports_missing_columns(drift_frame):
+    flt = DriftFilter().fit(drift_frame)
+    with pytest.raises(ValueError, match="missing"):
+        flt.transform(drift_frame.drop(columns=["stable_a"]))
+
+
+def test_build_preprocessor_adds_the_drift_step_before_selection(drift_frame):
+    cfg = {
+        "max_missing_ratio": 0.9,
+        "drop_constant": True,
+        "drift_filter": {"enabled": True, "max_ks": 0.3, "max_drop_ratio": 0.5},
+        "feature_selection": {"enabled": True, "top_k": 2},
+    }
+    pipeline = build_preprocessor(cfg, seed=0, n_jobs=1, model_type="random_forest")
+    assert [name for name, _ in pipeline.steps] == ["filter", "drift", "select", "impute"]
+
+    y = (drift_frame["stable_a"] > 1.0).astype(int)
+    transformed = pipeline.fit_transform(drift_frame, y)
+    assert not ({"drifting", "shifted_missing"} & set(transformed.columns))

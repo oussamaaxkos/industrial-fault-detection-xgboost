@@ -7,10 +7,13 @@ import pytest
 from faultdet.backtest import (
     backtest_model,
     chronological_order,
+    format_experiments_table,
     format_markdown_table,
     make_backtest_folds,
     run_backtest,
+    run_experiments,
     write_comparison,
+    write_experiments,
 )
 from faultdet.data import Dataset
 
@@ -105,3 +108,42 @@ def test_backtest_detects_no_signal_in_pure_noise(test_config, tmp_path):
 
     assert summary["pooled_roc_auc_lower"] < 0.5 < summary["pooled_roc_auc_upper"]
     assert summary["signal_detected"] is False
+
+
+def test_backtest_supports_the_ensemble(test_config):
+    result = run_backtest(test_config, model_types=["ensemble"])
+    summary = result["summary"][0]
+    assert summary["model"] == "ensemble"
+    assert summary["pooled_roc_auc"] > 0.6
+
+
+def test_run_experiments_gathers_and_ranks_the_variants(test_config, tmp_path):
+    import copy
+
+    variant = copy.deepcopy(test_config)
+    variant["preprocessing"]["feature_selection"] = {"enabled": True, "top_k": 8}
+    drift = copy.deepcopy(test_config)
+    drift["preprocessing"]["drift_filter"] = {"enabled": True, "max_ks": 0.3, "max_drop_ratio": 0.5}
+
+    result = run_experiments(
+        [("base", test_config), ("top8", variant), ("drift", drift)],
+        model_types=["xgboost", "random_forest"],
+    )
+
+    assert result["n_experiments"] == 3
+    assert len(result["rows"]) == 6
+    assert {r["experiment"] for r in result["rows"]} == {"base", "top8", "drift"}
+    aucs = [r["pooled_roc_auc"] for r in result["rows"]]
+    assert aucs == sorted(aucs, reverse=True)
+
+    table = format_experiments_table(result)
+    assert "| top8 |" in table and "variantes" in table
+
+    directory = write_experiments(result, tmp_path / "experiments")
+    for name in ("experiments.json", "experiments_summary.csv", "experiments_summary.md"):
+        assert (directory / name).exists(), name
+
+
+def test_run_experiments_requires_a_configuration():
+    with pytest.raises(ValueError):
+        run_experiments([])
