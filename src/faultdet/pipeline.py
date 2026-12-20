@@ -15,6 +15,7 @@ from faultdet.config import resolve_path
 from faultdet.data import Splits, load_dataset, profile_dataset, split_dataset
 from faultdet.evaluation import evaluate_split, plot_feature_importance
 from faultdet.model import (
+    SEARCH_SPACES,
     ModelBundle,
     check_model_type,
     compute_scale_pos_weight,
@@ -113,7 +114,10 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
     logger.info("scale_pos_weight = %.2f", scale_pos_weight)
 
     tuning_report = None
-    if cfg["tuning"]["enabled"]:
+    tunable = model_type in SEARCH_SPACES
+    if cfg["tuning"]["enabled"] and not tunable:
+        logger.info("No hyperparameter search for '%s': default parameters are used.", model_type)
+    if cfg["tuning"]["enabled"] and tunable:
         tuning_report = tune_hyperparameters(
             splits.train.X,
             splits.train.y,
@@ -141,7 +145,11 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
         splits.val.y,
         preprocessing_cfg=cfg["preprocessing"],
         params=params,
-        n_estimators=int(model_cfg["n_estimators_max"]),
+        n_estimators=(
+            int((model_cfg.get("ensemble") or {}).get("xgboost_n_estimators", 200))
+            if model_type == "ensemble"
+            else int(model_cfg["n_estimators_max"])
+        ),
         early_stopping_rounds=int(model_cfg["early_stopping_rounds"]),
         scale_pos_weight=scale_pos_weight,
         early_stopping_metric=model_cfg.get("early_stopping_metric", "logloss"),
@@ -207,6 +215,7 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
 
     column_filter = preprocessor.named_steps["filter"]
     selector = preprocessor.named_steps.get("select")
+    drift_filter = preprocessor.named_steps.get("drift")
     logger.info(
         "Features: %d after filtering, %d used by the model",
         len(column_filter.columns_out_),
@@ -240,6 +249,15 @@ def run_training(cfg: dict[str, Any]) -> dict[str, Any]:
                 "dropped_for_missing_values": column_filter.dropped_missing_,
                 "dropped_as_constant": column_filter.dropped_constant_,
                 "n_features_after_filter": len(column_filter.columns_out_),
+                "drift_filter": {
+                    "enabled": drift_filter is not None,
+                    "dropped_sensors": None if drift_filter is None else drift_filter.dropped_,
+                    "top_drift_scores": (
+                        None
+                        if drift_filter is None
+                        else drift_filter.scores_.head(20).round(4).to_dict()
+                    ),
+                },
                 "feature_selection": {
                     "enabled": selector is not None,
                     "top_k": None if selector is None else int(selector.top_k),

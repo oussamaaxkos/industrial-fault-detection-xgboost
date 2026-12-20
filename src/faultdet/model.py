@@ -10,6 +10,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from scipy.stats import loguniform, randint, uniform
+from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.ensemble import ExtraTreesClassifier, RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import precision_recall_curve
@@ -22,7 +23,7 @@ from faultdet.utils import get_logger, to_builtin
 
 logger = get_logger(__name__)
 
-SUPPORTED_MODELS = ("xgboost", "logistic_regression", "random_forest", "extra_trees")
+SUPPORTED_MODELS = ("xgboost", "logistic_regression", "random_forest", "extra_trees", "ensemble")
 EARLY_STOPPING_METRICS = ("logloss", "auc", "aucpr")
 
 # Search spaces explored by the randomised search. The `clf__` prefix targets the
@@ -58,6 +59,43 @@ SEARCH_SPACES: dict[str, dict[str, Any]] = {
 }
 
 
+class SoftVotingEnsemble(BaseEstimator, ClassifierMixin):
+    """Average of the fault probabilities predicted by several classifiers.
+
+    Averaging models of different families reduces the variance of the predictions, which
+    matters when the training set holds only a few dozen faults. XGBoost (with
+    `scale_pos_weight`) and the balanced random forest both push their probabilities towards
+    a balanced prior, so their scales are comparable and a plain mean is meaningful.
+    """
+
+    def __init__(self, members: list[tuple[str, Any]]):
+        self.members = members
+
+    def fit(self, X: pd.DataFrame, y: Any) -> SoftVotingEnsemble:
+        for _, estimator in self.members:
+            estimator.fit(X, y)
+        self.classes_ = np.array([0, 1])
+        self.feature_names_in_ = np.asarray(X.columns, dtype=object)
+        return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        fault = np.mean([est.predict_proba(X)[:, 1] for _, est in self.members], axis=0)
+        return np.column_stack([1.0 - fault, fault])
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        return (self.predict_proba(X)[:, 1] >= 0.5).astype(int)
+
+    @property
+    def feature_importances_(self) -> np.ndarray:
+        """Mean of the member importances, each normalised to sum to one."""
+        scores = []
+        for _, est in self.members:
+            values = np.asarray(est.feature_importances_, dtype=float)
+            total = values.sum()
+            scores.append(values / total if total > 0 else values)
+        return np.mean(scores, axis=0)
+
+
 def check_model_type(model_type: str) -> str:
     if model_type not in SUPPORTED_MODELS:
         raise ValueError(f"Unknown model type '{model_type}'. Supported: {SUPPORTED_MODELS}.")
@@ -68,9 +106,15 @@ def default_params(model_cfg: dict[str, Any], model_type: str) -> dict[str, Any]
     """Default hyperparameters of a model type, read from the `model` config section.
 
     XGBoost parameters live in `model.params`; the other models are configured in
-    `model.other_params.<type>`.
+    `model.other_params.<type>`. The ensemble has no parameters of its own: it returns the
+    parameters of its two members, `{"xgboost": {...}, "random_forest": {...}}`.
     """
     check_model_type(model_type)
+    if model_type == "ensemble":
+        return {
+            "xgboost": default_params(model_cfg, "xgboost"),
+            "random_forest": default_params(model_cfg, "random_forest"),
+        }
     if model_type == "xgboost":
         return {k: v for k, v in (model_cfg.get("params") or {}).items() if k != "n_estimators"}
     return dict((model_cfg.get("other_params") or {}).get(model_type) or {})
@@ -138,10 +182,33 @@ def build_estimator(
 
     The class imbalance is handled with `scale_pos_weight` for XGBoost and with balanced
     class weights for the scikit-learn models. `n_estimators` and the early stopping
-    arguments only concern XGBoost; the forests take their number of trees from `params`.
+    arguments only concern XGBoost (also the XGBoost member of the ensemble, which is trained
+    with a fixed number of trees); the forests take their number of trees from `params`.
     """
     check_model_type(model_type)
     params = dict(params)
+
+    if model_type == "ensemble":
+        members = [
+            (
+                "xgboost",
+                build_estimator(
+                    "xgboost",
+                    params.get("xgboost") or {},
+                    scale_pos_weight=scale_pos_weight,
+                    n_estimators=n_estimators,
+                    seed=seed,
+                    n_jobs=n_jobs,
+                ),
+            ),
+            (
+                "random_forest",
+                build_estimator(
+                    "random_forest", params.get("random_forest") or {}, seed=seed, n_jobs=n_jobs
+                ),
+            ),
+        ]
+        return SoftVotingEnsemble(members)
 
     if model_type == "xgboost":
         params.pop("n_estimators", None)
@@ -190,6 +257,8 @@ def tune_hyperparameters(
     Folds respect the chronology (expanding window) when the split is temporal.
     """
     check_model_type(model_type)
+    if model_type not in SEARCH_SPACES:
+        raise ValueError(f"Hyperparameter search is not available for '{model_type}'.")
     pipeline = Pipeline(
         [
             (
@@ -365,6 +434,8 @@ class ModelBundle:
             return "Feature importance (gain)", "Average gain"
         if self.model_type == "logistic_regression":
             return "Feature importance (absolute coefficient)", "Absolute standardised coefficient"
+        if self.model_type == "ensemble":
+            return "Feature importance (mean of the members)", "Mean normalised importance"
         return "Feature importance (impurity decrease)", "Mean decrease in impurity"
 
     def feature_importance(self, importance_type: str = "gain") -> pd.Series:
@@ -383,7 +454,9 @@ class ModelBundle:
             name = "abs_coefficient"
         else:
             series = pd.Series(self.model.feature_importances_, index=used, dtype=float)
-            name = "impurity_decrease"
+            name = "mean_normalised_importance" if self.model_type == "ensemble" else (
+                "impurity_decrease"
+            )
         return series.fillna(0.0).sort_values(ascending=False).rename(name)
 
     def save(self, path: str | Path) -> Path:
